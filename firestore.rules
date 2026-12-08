@@ -1,0 +1,361 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Global Hardened Primitives ===
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Positive-only RBAC lookups (eliminates default-allow inversion)
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'bambleshrawani@gmail.com';
+    }
+
+    function hasUserRole(targetRole) {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == targetRole;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || hasUserRole('admin');
+    }
+
+    function isInvestigator() {
+      return hasUserRole('investigator');
+    }
+
+    function canWriteEvidence() {
+      return isAdmin() || isInvestigator();
+    }
+
+    function matchesActorRole(claimedRole) {
+      return (claimedRole == 'admin' && isAdmin()) ||
+        (claimedRole == 'investigator' && isInvestigator()) ||
+        claimedRole == 'viewer';
+    }
+
+    // === Validation Blueprints (Anti-Update-Gap) ===
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 100 &&
+        data.role in ['admin', 'investigator', 'viewer'] &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidForensicCase(data, caseId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'incidentType', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'title', 'description', 'incidentType', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == caseId &&
+        isValidId(data.ownerId) &&
+        data.title is string &&
+        data.title.size() >= 2 &&
+        data.title.size() <= 200 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
+        data.incidentType is string &&
+        data.incidentType.size() >= 2 &&
+        data.incidentType.size() <= 120 &&
+        data.status in ['open', 'review', 'closed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCaseEntity(data, caseId, entityId) {
+      return data.keys().hasAll(['id', 'caseId', 'ownerId', 'name', 'type', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'caseId', 'ownerId', 'name', 'type', 'description', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == entityId &&
+        isValidId(data.caseId) &&
+        data.caseId == caseId &&
+        isValidId(data.ownerId) &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 200 &&
+        data.type in ['person', 'device', 'file', 'account', 'event', 'ip'] &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidCaseRelation(data, caseId, relationId) {
+      return data.keys().hasAll(['id', 'caseId', 'ownerId', 'source', 'target', 'label', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'caseId', 'ownerId', 'source', 'target', 'label', 'confidence', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == relationId &&
+        isValidId(data.caseId) &&
+        data.caseId == caseId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.source) &&
+        isValidId(data.target) &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 64 &&
+        (!('confidence' in data) || (data.confidence is number && data.confidence >= 0 && data.confidence <= 1)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidAuditEntry(data, caseId, logId) {
+      return data.keys().hasAll(['id', 'caseId', 'ownerId', 'actorId', 'actorRole', 'action', 'targetType', 'targetId', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'caseId', 'ownerId', 'actorId', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.id == logId &&
+        isValidId(data.caseId) &&
+        data.caseId == caseId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.actorId) &&
+        data.actorId == request.auth.uid &&
+        data.actorRole in ['admin', 'investigator', 'viewer'] &&
+        data.action is string &&
+        data.action.size() >= 2 &&
+        data.action.size() <= 64 &&
+        data.targetType is string &&
+        data.targetType.size() >= 1 &&
+        data.targetType.size() <= 64 &&
+        data.targetId is string &&
+        data.targetId.size() >= 1 &&
+        data.targetId.size() <= 128 &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 500)) &&
+        data.createdAt is timestamp;
+    }
+
+    // === Collection: /users/{userId} ===
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && isAdmin();
+
+      // Least-privilege creation: non-admins may only self-create with role == 'viewer'
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        (
+          (isOwner(userId) && incoming().role == 'viewer') ||
+          isAdmin()
+        );
+
+      // Action-based update: owners may update displayName only; only Admins may change role
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])) ||
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() && isValidId(userId) && isAdmin();
+
+      // Pillar 6: Split-Collection PII Isolation (/users/{userId}/private/{docId})
+      match /private/{docId} {
+        allow get: if isVerified() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || isAdmin());
+
+        allow update: if isVerified() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']) &&
+          (isOwner(userId) || isAdmin());
+
+        allow delete: if isVerified() && isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // === Collection: /cases/{caseId} ===
+    match /cases/{caseId} {
+      function isCaseOwner(data) {
+        return isVerified() && data.ownerId == request.auth.uid;
+      }
+
+      function parentCase() {
+        return get(/databases/$(database)/documents/cases/$(caseId));
+      }
+
+      function hasParentCaseReadAccess() {
+        return exists(/databases/$(database)/documents/cases/$(caseId)) &&
+          (parentCase().data.ownerId == request.auth.uid || isAdmin());
+      }
+
+      function hasParentCaseWriteAccess() {
+        return exists(/databases/$(database)/documents/cases/$(caseId)) &&
+          canWriteEvidence() &&
+          (
+            isAdmin() ||
+            (parentCase().data.ownerId == request.auth.uid && parentCase().data.status != 'closed')
+          );
+      }
+
+      allow get: if isVerified() && isValidId(caseId) && (isCaseOwner(existing()) || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(caseId) &&
+        isValidForensicCase(incoming(), caseId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        canWriteEvidence();
+
+      allow update: if isVerified() &&
+        isValidId(caseId) &&
+        isValidForensicCase(incoming(), caseId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        canWriteEvidence() &&
+        (
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'incidentType', 'status', 'updatedAt'])) ||
+          (isCaseOwner(existing()) &&
+            existing().status != 'closed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'incidentType', 'status', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() &&
+        isValidId(caseId) &&
+        canWriteEvidence() &&
+        (isAdmin() || (isCaseOwner(existing()) && existing().status != 'closed'));
+
+      // Subcollection: /cases/{caseId}/entities/{entityId}
+      match /entities/{entityId} {
+        allow get: if isVerified() && isValidId(caseId) && isValidId(entityId) && hasParentCaseReadAccess();
+        allow list: if isVerified() && isValidId(caseId) &&
+          (existing().ownerId == request.auth.uid || isAdmin()) &&
+          hasParentCaseReadAccess();
+
+        allow create: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(entityId) &&
+          isValidCaseEntity(incoming(), caseId, entityId) &&
+          incoming().createdAt == request.time &&
+          hasParentCaseWriteAccess() &&
+          incoming().ownerId == parentCase().data.ownerId;
+
+        allow update: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(entityId) &&
+          isValidCaseEntity(incoming(), caseId, entityId) &&
+          incoming().id == existing().id &&
+          incoming().caseId == existing().caseId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'description', 'updatedAt']) &&
+          hasParentCaseWriteAccess();
+
+        allow delete: if isVerified() && isValidId(caseId) && isValidId(entityId) && hasParentCaseWriteAccess();
+      }
+
+      // Subcollection: /cases/{caseId}/relations/{relationId}
+      match /relations/{relationId} {
+        allow get: if isVerified() && isValidId(caseId) && isValidId(relationId) && hasParentCaseReadAccess();
+        allow list: if isVerified() && isValidId(caseId) &&
+          (existing().ownerId == request.auth.uid || isAdmin()) &&
+          hasParentCaseReadAccess();
+
+        allow create: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(relationId) &&
+          isValidCaseRelation(incoming(), caseId, relationId) &&
+          incoming().createdAt == request.time &&
+          hasParentCaseWriteAccess() &&
+          incoming().ownerId == parentCase().data.ownerId;
+
+        allow update: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(relationId) &&
+          isValidCaseRelation(incoming(), caseId, relationId) &&
+          incoming().id == existing().id &&
+          incoming().caseId == existing().caseId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['source', 'target', 'label', 'confidence', 'updatedAt']) &&
+          hasParentCaseWriteAccess();
+
+        allow delete: if isVerified() && isValidId(caseId) && isValidId(relationId) && hasParentCaseWriteAccess();
+      }
+
+      // Subcollection: /cases/{caseId}/audit_logs/{logId} (Append-Only Chain of Custody)
+      match /audit_logs/{logId} {
+        allow get: if isVerified() && isValidId(caseId) && isValidId(logId) && hasParentCaseReadAccess();
+        allow list: if isVerified() && isValidId(caseId) &&
+          (existing().ownerId == request.auth.uid || isAdmin()) &&
+          hasParentCaseReadAccess();
+
+        allow create: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(logId) &&
+          isValidAuditEntry(incoming(), caseId, logId) &&
+          incoming().createdAt == request.time &&
+          matchesActorRole(incoming().actorRole) &&
+          hasParentCaseReadAccess() &&
+          incoming().ownerId == parentCase().data.ownerId;
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

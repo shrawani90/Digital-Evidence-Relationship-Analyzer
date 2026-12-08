@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Digital Evidence Relationship Analyzer</title>
+    <meta
+      name="description"
+      content="Mathematical digital investigation & cyber forensics platform powered by Discrete Structures & Computability Theory (DSCT) - Transitive Closure, Set Theory, Relations, Automata, CFG, & PDA."
+    />
+    <meta property="og:title" content="Digital Evidence Relationship Analyzer" />
+    <meta
+      property="og:description"
+      content="Mathematical digital investigation & cyber forensics platform powered by Discrete Structures & Computability Theory (DSCT) - Transitive Closure, Set Theory, Relations, Automata, CFG, & PDA."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener('unhandledrejection', function (event) {
+        var reason = event && event.reason;
+        var msg = typeof reason === 'string' ? reason : (reason && reason.message) || '';
+        var stack = (reason && reason.stack) || '';
+        var isViteHmrWsError =
+          msg.indexOf('WebSocket closed without opened') !== -1 ||
+          (msg.indexOf('failed to connect to websocket') !== -1 &&
+            (stack.indexOf('@vite/client') !== -1 || stack === ''));
+        if (isViteHmrWsError) {
+          event.preventDefault();
+        }
+      });
+    </script>
+  </head>
+  <body class="bg-[#080C14] text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "Digital Evidence Relationship Analyzer",
+  "description": "Mathematical digital investigation & cyber forensics platform powered by Discrete Structures & Computability Theory (DSCT) - Transitive Closure, Set Theory, Relations, Automata, CFG, & PDA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

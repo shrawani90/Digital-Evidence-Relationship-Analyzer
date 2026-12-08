@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Dark Forensics Surface Hierarchy */
+  --color-forensic-canvas: #080c14;
+  --color-forensic-surface: #0d131f;
+  --color-forensic-elevated: #121a29;
+  --color-forensic-border: #1c2636;
+  --color-forensic-border-strong: #29364d;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #080c14;
+    color: #e6edf7;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    letter-spacing: 0.005em;
+  }
+
+  /* Tabular numerals across monospace telemetry, matrices, and tables */
+  code,
+  pre,
+  kbd,
+  samp,
+  .font-mono,
+  table,
+  td,
+  th {
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #6366f1;
+    outline-offset: 1px;
+  }
+}
+
+/* Forensic surface utilities for cohesive elevation and hairline borders */
+.forensic-page {
+  background-color: #080c14;
+  color: #e6edf7;
+}
+
+.forensic-panel {
+  background-color: #0d131f;
+  border: 1px solid #1c2636;
+  border-radius: 0.75rem;
+}
+
+.forensic-subsurface {
+  background-color: #0a0f19;
+  border: 1px solid #1a2434;
+  border-radius: 0.625rem;
+}
+
+.forensic-data {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Refined dark scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #080c14;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
