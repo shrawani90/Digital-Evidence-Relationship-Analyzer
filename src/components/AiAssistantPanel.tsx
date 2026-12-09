@@ -751,6 +751,22 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                     {investigateResult.model} · {new Date(investigateResult.generatedAt).toLocaleString()}
                   </span>
                 </div>
+                {investigateResult.model === 'deterministic-dsct-fallback' && (
+                  <div className="px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-700/50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+                    <span className="flex items-center gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      Deterministic Proof Mode active while AI service is rate-limited (HTTP 429).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => runInvestigation(lastInvestigateMode)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-100 font-medium"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Retry AI</span>
+                    </button>
+                  </div>
+                )}
                 <p className="text-xs text-slate-200 leading-relaxed">{investigateResult.executiveSummary}</p>
 
                 {investigateResult.citedIds.length > 0 && (
@@ -1109,6 +1125,22 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                     {hybridAi.model} · {new Date(hybridAi.generatedAt).toLocaleString()}
                   </span>
                 </div>
+                {hybridAi.model === 'deterministic-dsct-fallback' && (
+                  <div className="px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-700/50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+                    <span className="flex items-center gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      Deterministic Hybrid Synthesis active while AI service is rate-limited (HTTP 429).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => runHybridAnalysis()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-100 font-medium"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Retry AI</span>
+                    </button>
+                  </div>
+                )}
                 <p className="text-xs text-slate-200 leading-relaxed">{hybridAi.summary}</p>
               </div>
 
@@ -1319,6 +1351,22 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
                     {explainResult.topic} · {explainResult.model}
                   </span>
                 </div>
+                {explainResult.model === 'deterministic-dsct-fallback' && (
+                  <div className="px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-700/50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+                    <span className="flex items-center gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      Deterministic DSCT Explanation active while AI service is rate-limited (HTTP 429).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => runExplainer()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-100 font-medium"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Retry AI</span>
+                    </button>
+                  </div>
+                )}
                 <p className="text-xs text-slate-200 leading-relaxed">{explainResult.plainLanguageSummary}</p>
                 <div className="p-3.5 rounded-lg bg-[#080C14] border border-[#1C2636] text-xs text-slate-300 leading-relaxed">
                   <span className="font-mono text-indigo-300 font-medium">Forensic Significance: </span>

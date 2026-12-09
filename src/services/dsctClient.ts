@@ -6,6 +6,84 @@ import {
   TestSuiteResult,
 } from '../types';
 
+/**
+ * Computes exact multi-hop indirect transitive closure paths (R+ \ R) synchronously
+ * using Roy-Warshall + shortest-path reconstruction (matching server/dsct_engine.py 1:1)
+ * so GraphView Indirect R+ arcs and counters update immediately upon adding entities/edges.
+ */
+export function computeImmediateIndirectPaths(
+  entities: EvidenceEntity[],
+  relations: EvidenceRelation[]
+): IndirectPath[] {
+  const nodes = entities.map((e) => e.id);
+  const n = nodes.length;
+  if (n < 2 || relations.length === 0) return [];
+
+  const nodeToIdx = new Map<string, number>();
+  nodes.forEach((id, idx) => nodeToIdx.set(id, idx));
+
+  const W: number[][] = Array.from({ length: n }, () => Array(n).fill(0));
+  const dist: number[][] = Array.from({ length: n }, () => Array(n).fill(Infinity));
+  const nextNode: (number | null)[][] = Array.from({ length: n }, () => Array(n).fill(null));
+
+  for (let i = 0; i < n; i++) dist[i][i] = 0;
+
+  relations.forEach((r) => {
+    const u = nodeToIdx.get(r.source);
+    const v = nodeToIdx.get(r.target);
+    if (u !== undefined && v !== undefined && u !== v) {
+      W[u][v] = 1;
+      dist[u][v] = 1;
+      nextNode[u][v] = v;
+    }
+  });
+
+  const direct = W.map((row) => [...row]);
+
+  for (let k = 0; k < n; k++) {
+    for (let i = 0; i < n; i++) {
+      if (W[i][k] === 0) continue;
+      for (let j = 0; j < n; j++) {
+        if (W[k][j] === 1) {
+          W[i][j] = 1;
+          if (dist[i][k] + dist[k][j] < dist[i][j]) {
+            dist[i][j] = dist[i][k] + dist[k][j];
+            nextNode[i][j] = nextNode[i][k];
+          }
+        }
+      }
+    }
+  }
+
+  const indirect: IndirectPath[] = [];
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      if (i !== j && W[i][j] === 1 && direct[i][j] === 0) {
+        const path: string[] = [];
+        let curr: number | null = i;
+        const visited = new Set<number>();
+        while (curr !== null && !visited.has(curr)) {
+          visited.add(curr);
+          path.push(nodes[curr]);
+          if (curr === j) break;
+          curr = nextNode[curr][j];
+        }
+        const hops = path.length > 1 ? path.length - 1 : 0;
+        if (hops >= 2) {
+          indirect.push({
+            source: nodes[i],
+            target: nodes[j],
+            hops,
+            path,
+            explanation: `Indirect connection: ${nodes[i]} → ${nodes[j]} via ${path.length - 2} intermediate entities (${path.join(' → ')})`,
+          });
+        }
+      }
+    }
+  }
+  return indirect;
+}
+
 export async function requestDSCTAnalysis(
   entities: EvidenceEntity[],
   relations: EvidenceRelation[],

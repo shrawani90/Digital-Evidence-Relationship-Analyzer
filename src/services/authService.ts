@@ -1122,3 +1122,120 @@ export async function seedDemoDataOnServer(): Promise<{
     };
   }
 }
+
+export interface HydratedServerCase {
+  id: string;
+  title: string;
+  incidentType: string;
+  description: string;
+  sampleLogs: string;
+  entities: any[];
+  relations: any[];
+}
+
+/**
+ * Fetches all persisted forensic cases (with entities, relations, and logs) from SQLite.
+ */
+export async function fetchCasesFromServer(): Promise<{
+  success: boolean;
+  cases?: HydratedServerCase[];
+  message?: string;
+}> {
+  try {
+    const res = await fetch('/api/db/cases?include=full', {
+      credentials: 'same-origin',
+      headers: buildSessionHeaders({ includeToken: false }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !Array.isArray(data)) {
+      return {
+        success: false,
+        message: data?.message || data?.error || `Failed to load cases from SQLite (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      success: true,
+      cases: data as HydratedServerCase[],
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'Unable to reach SQLite database service.',
+    };
+  }
+}
+
+/**
+ * Persists entity/relation/log edits for an existing case atomically to SQLite via POST /api/db/sync.
+ * Enforces server-side RBAC (HTTP 403 for Viewer/Guest, logged as ACCESS_DENIED_403) and returns
+ * normalized persisted entities/relations so UI state stays strictly aligned with SQLite.
+ */
+export async function syncCaseToServer(payload: {
+  case_id: string;
+  case_name: string;
+  description: string;
+  incident_type: string;
+  sample_logs?: string;
+  entities: any[];
+  relations: any[];
+  strict_relations?: boolean;
+}): Promise<{
+  success: boolean;
+  entities?: any[];
+  relations?: any[];
+  skippedRelations?: number;
+  droppedRelations?: Array<{ source?: string; target?: string; label?: string; reason: string }>;
+  forbidden?: boolean;
+  expired?: boolean;
+  message?: string;
+}> {
+  try {
+    const res = await fetch('/api/db/sync', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildSessionHeaders({ json: true, includeToken: true }),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+
+    if (res.status === 401) {
+      handleSessionExpired();
+      return {
+        success: false,
+        expired: true,
+        message: data?.message || 'Your session has expired. Sign in as an Investigator or Administrator to save changes.',
+      };
+    }
+    if (res.status === 403) {
+      if (getStoredToken()) void verifyCurrentSession();
+      return {
+        success: false,
+        forbidden: true,
+        message:
+          data?.message ||
+          'Forbidden (HTTP 403): Only Investigators and Administrators can modify evidence records in SQLite.',
+      };
+    }
+    if (!res.ok || data?.status !== 'success') {
+      return {
+        success: false,
+        droppedRelations: Array.isArray(data?.dropped_relations) ? data.dropped_relations : undefined,
+        message: data?.message || `Failed to persist case updates to SQLite (HTTP ${res.status}).`,
+      };
+    }
+
+    return {
+      success: true,
+      entities: Array.isArray(data.entities) ? data.entities : undefined,
+      relations: Array.isArray(data.relations) ? data.relations : undefined,
+      skippedRelations: typeof data.skipped_relations === 'number' ? data.skipped_relations : 0,
+      droppedRelations: Array.isArray(data.dropped_relations) ? data.dropped_relations : [],
+      message: data.message,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'Connection error while synchronizing case to SQLite.',
+    };
+  }
+}

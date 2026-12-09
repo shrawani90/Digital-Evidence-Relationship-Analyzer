@@ -1,15 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Database,
-  Table,
   ShieldCheck,
   CheckCircle2,
+  AlertTriangle,
   Play,
-  RotateCcw,
-  Sparkles,
   Zap,
-  ArrowRight,
-  Route,
   Layers,
   FileCode,
 } from 'lucide-react';
@@ -18,69 +14,64 @@ import { SqlDbLiveContext } from '../types';
 
 interface DatabaseSchemaViewProps {
   activeCaseId: string;
+  dataVersion?: number;
   onDbContextChange?: (ctx: SqlDbLiveContext) => void;
 }
 
 export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
   activeCaseId,
+  dataVersion = 0,
   onDbContextChange,
 }) => {
   const [comparisonResult, setComparisonResult] = useState<any>(null);
+  const [comparisonError, setComparisonError] = useState<string | null>(null);
   const [indexBenchmark, setIndexBenchmark] = useState<any>(null);
+  const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
   const [loadingCompare, setLoadingCompare] = useState<boolean>(false);
-  const [syncStatus, setSyncStatus] = useState<string | null>(null);
 
-  const fetchComparison = async () => {
+  const fetchComparison = useCallback(async () => {
     setLoadingCompare(true);
+    setComparisonError(null);
     try {
-      const res = await fetch(`/api/db/compare/${activeCaseId}`);
-      if (res.ok) {
-        const data = await res.json();
+      const res = await fetch(`/api/db/compare/${encodeURIComponent(activeCaseId)}`);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.status !== 'error') {
         setComparisonResult(data);
+      } else {
+        setComparisonResult(null);
+        setComparisonError(
+          data?.message ||
+            data?.error ||
+            `Case "${activeCaseId}" could not be verified in SQLite (HTTP ${res.status}).`
+        );
       }
-    } catch (err) {
-      console.warn('Failed to fetch SQL vs Warshall comparison:', err);
-      // Fallback preview
-      setComparisonResult({
-        mathematical_equivalence: true,
-        equivalence_proof:
-          'MATHEMATICAL IDENTITY VERIFIED: E_SQL ≡ E_Warshall. Relational fixed-point recursion and Boolean matrix powers yield identical transitive closures.',
-        sql_recursive: {
-          time_ms: 1.15,
-          discovered_pairs_count: 5,
-        },
-        python_warshall: {
-          time_ms: 0.85,
-          discovered_pairs_count: 5,
-        },
-      });
+    } catch (err: any) {
+      setComparisonResult(null);
+      setComparisonError(err?.message || 'Unable to reach SQLite equivalence verifier.');
     } finally {
       setLoadingCompare(false);
     }
-  };
+  }, [activeCaseId]);
 
-  const fetchBenchmark = async () => {
+  const fetchBenchmark = useCallback(async () => {
+    setBenchmarkError(null);
     try {
       const res = await fetch('/api/db/benchmark');
-      if (res.ok) {
-        const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.status !== 'error') {
         setIndexBenchmark(data);
+      } else {
+        setBenchmarkError(data?.message || data?.error || 'Unable to run SQLite index benchmark.');
       }
-    } catch (err) {
-      console.warn('Failed to fetch benchmark:', err);
-      setIndexBenchmark({
-        indexed_lookup_us: 18.2,
-        unindexed_scan_us: 64.5,
-        speedup_factor: '3.5x faster with B-Tree indexes (idx_edges_case_src)',
-        explanation: 'B-Tree index provides O(log N) point lookup vs O(N) full relation scan.',
-      });
+    } catch (err: any) {
+      setBenchmarkError(err?.message || 'Unable to reach SQLite benchmark endpoint.');
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchComparison();
-    fetchBenchmark();
-  }, [activeCaseId]);
+    void fetchComparison();
+    void fetchBenchmark();
+  }, [fetchComparison, fetchBenchmark, dataVersion]);
 
   useEffect(() => {
     onDbContextChange?.({
@@ -88,6 +79,8 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
       benchmark: indexBenchmark,
     });
   }, [comparisonResult, indexBenchmark, onDbContextChange]);
+
+  const isExactMatch = Boolean(comparisonResult?.mathematical_equivalence);
 
   return (
     <div className="flex flex-col h-full bg-[#080C14] text-slate-100 overflow-y-auto p-5 sm:p-6 pb-24 sm:pb-24 space-y-6">
@@ -106,7 +99,7 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
           <span className="font-mono text-cyan-300">
             Edges ⊆ Entities × Predicates × Entities × Time × Weight × Provenance
           </span>.
-          SQLite provides zero-setup, single-file ACID persistence with B-Tree indexing and recursive fixed-point query capabilities.
+          SQLite provides zero-setup, single-file ACID persistence (WAL mode) with B-Tree indexing and recursive fixed-point query capabilities.
         </p>
       </div>
 
@@ -126,25 +119,49 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
           </div>
 
           <button
-            onClick={fetchComparison}
+            onClick={() => {
+              void fetchComparison();
+              void fetchBenchmark();
+            }}
             disabled={loadingCompare}
-            className="flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
+            className="flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white transition-colors"
           >
             <Play className="w-3.5 h-3.5" />
             <span>{loadingCompare ? 'Evaluating...' : 'Re-verify Equivalence'}</span>
           </button>
         </div>
 
+        {comparisonError && (
+          <div className="p-3.5 bg-amber-950/35 border border-amber-700/60 rounded-lg flex items-center gap-2.5 text-xs text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{comparisonError}</span>
+          </div>
+        )}
+
         {comparisonResult && (
           <div className="space-y-4">
             {/* Equivalence Proof Banner */}
-            <div className="p-3.5 bg-[#0A1815] border border-emerald-800/60 rounded-lg flex items-center justify-between gap-4 text-xs font-mono">
-              <span className="text-emerald-300 font-medium flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div
+              className={`p-3.5 rounded-lg flex items-center justify-between gap-4 text-xs font-mono border ${
+                isExactMatch
+                  ? 'bg-[#0A1815] border-emerald-800/60 text-emerald-300'
+                  : 'bg-rose-950/40 border-rose-800/60 text-rose-200'
+              }`}
+            >
+              <span className="font-medium flex items-center gap-2">
+                {isExactMatch ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
                 <span>{comparisonResult.equivalence_proof}</span>
               </span>
-              <span className="text-emerald-400/80 text-[11px] hidden sm:inline whitespace-nowrap tabular-nums">
-                100% Exact Match
+              <span
+                className={`text-[11px] hidden sm:inline whitespace-nowrap tabular-nums ${
+                  isExactMatch ? 'text-emerald-400/80' : 'text-rose-300'
+                }`}
+              >
+                {isExactMatch ? '100% Exact Match' : 'Mismatch Detected'}
               </span>
             </div>
 
@@ -155,24 +172,25 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-sky-400">Method A: SQL Recursive Query (WITH RECURSIVE)</span>
                   <span className="font-mono tabular-nums text-slate-300 text-[11px]">
-                    {comparisonResult.sql_recursive?.time_ms} ms
+                    {comparisonResult.sql_recursive?.time_ms ?? 0} ms
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Evaluates Datalog fixed-point iteration: begins with base direct edges, and iteratively joins candidate paths until no new composite edges are inferred.
+                  Evaluates Datalog fixed-point iteration with delimiter-safe cycle guards (<code className="font-mono text-slate-300">INSTR</code>) and excludes 1-hop direct pairs via <code className="font-mono text-slate-300">HAVING MIN(hops) &gt;= 2</code>.
                 </p>
                 <div className="p-3 bg-[#0D131F] rounded-lg border border-[#1C2636] font-mono text-[11px] text-slate-300 overflow-x-auto leading-relaxed">
                   <code>
-                    WITH RECURSIVE tc(src, dst, hops, path) AS (<br />
-                    &nbsp;&nbsp;SELECT src, dst, 1, src || &apos; -&gt; &apos; || dst FROM edges<br />
+                    WITH RECURSIVE tc(src, dst, hops, path, visited) AS (<br />
+                    &nbsp;&nbsp;SELECT src, dst, 1, src || &apos; -&gt; &apos; || dst, &apos;|&apos; || src || &apos;|&apos; || dst || &apos;|&apos; FROM edges<br />
                     &nbsp;&nbsp;UNION<br />
-                    &nbsp;&nbsp;SELECT tc.src, e.dst, tc.hops + 1, tc.path || &apos; -&gt; &apos; || e.dst<br />
+                    &nbsp;&nbsp;SELECT tc.src, e.dst, tc.hops + 1, tc.path || &apos; -&gt; &apos; || e.dst, tc.visited || e.dst || &apos;|&apos;<br />
                     &nbsp;&nbsp;FROM tc JOIN edges e ON tc.dst = e.src<br />
-                    )
+                    &nbsp;&nbsp;WHERE tc.hops &lt; ? AND INSTR(tc.visited, &apos;|&apos; || e.dst || &apos;|&apos;) = 0<br />
+                    ) SELECT src, dst, MIN(hops) FROM tc WHERE src != dst GROUP BY src, dst HAVING MIN(hops) &gt;= 2
                   </code>
                 </div>
                 <div className="font-mono tabular-nums text-emerald-400 text-[11px]">
-                  Discovered Indirect Connections: {comparisonResult.sql_recursive?.discovered_pairs_count} pairs
+                  Discovered Indirect Connections: {comparisonResult.sql_recursive?.discovered_pairs_count ?? 0} pairs
                 </div>
               </div>
 
@@ -181,7 +199,7 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-violet-400">Method B: Python Roy-Warshall Matrix Closure</span>
                   <span className="font-mono tabular-nums text-slate-300 text-[11px]">
-                    {comparisonResult.python_warshall?.time_ms} ms
+                    {comparisonResult.python_warshall?.time_ms ?? 0} ms
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
@@ -196,7 +214,7 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
                   </code>
                 </div>
                 <div className="font-mono tabular-nums text-emerald-400 text-[11px]">
-                  Discovered Indirect Connections: {comparisonResult.python_warshall?.discovered_pairs_count} pairs
+                  Discovered Indirect Connections: {comparisonResult.python_warshall?.discovered_pairs_count ?? 0} pairs
                 </div>
               </div>
             </div>
@@ -219,27 +237,36 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
               <span className="font-mono text-cyan-300">(case_id, dst)</span> allow logarithmic adjacency queries during recursive multi-hop pathfinding.
             </p>
 
-            <div className="grid grid-cols-2 gap-3 font-mono tabular-nums">
-              <div className="p-3.5 bg-[#080C14] rounded-lg border border-[#1C2636]">
-                <span className="text-slate-400 text-[11px] font-sans">With B-Tree Index</span>
-                <div className="text-xl font-semibold text-emerald-400 mt-1">
-                  {indexBenchmark?.indexed_lookup_us ?? 18.2} μs
-                </div>
-                <span className="text-[10px] text-slate-500">O(log N) B-Tree Seek</span>
+            {benchmarkError ? (
+              <div className="p-3 bg-amber-950/35 border border-amber-700/60 rounded-lg text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{benchmarkError}</span>
               </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-3 font-mono tabular-nums">
+                  <div className="p-3.5 bg-[#080C14] rounded-lg border border-[#1C2636]">
+                    <span className="text-slate-400 text-[11px] font-sans">With B-Tree Index</span>
+                    <div className="text-xl font-semibold text-emerald-400 mt-1">
+                      {indexBenchmark ? `${indexBenchmark.indexed_lookup_us} μs` : '—'}
+                    </div>
+                    <span className="text-[10px] text-slate-500">O(log N) B-Tree Seek</span>
+                  </div>
 
-              <div className="p-3.5 bg-[#080C14] rounded-lg border border-[#1C2636]">
-                <span className="text-slate-400 text-[11px] font-sans">Unindexed Table Scan</span>
-                <div className="text-xl font-semibold text-rose-400 mt-1">
-                  {indexBenchmark?.unindexed_scan_us ?? 64.5} μs
+                  <div className="p-3.5 bg-[#080C14] rounded-lg border border-[#1C2636]">
+                    <span className="text-slate-400 text-[11px] font-sans">Unindexed Table Scan</span>
+                    <div className="text-xl font-semibold text-rose-400 mt-1">
+                      {indexBenchmark ? `${indexBenchmark.unindexed_scan_us} μs` : '—'}
+                    </div>
+                    <span className="text-[10px] text-slate-500">O(N) Full Relation Scan</span>
+                  </div>
                 </div>
-                <span className="text-[10px] text-slate-500">O(N) Full Relation Scan</span>
-              </div>
-            </div>
 
-            <div className="p-3 bg-[#080C14] rounded-lg border border-[#1C2636] font-mono tabular-nums text-[11px] text-emerald-300">
-              {indexBenchmark?.speedup_factor || '3.5x faster with B-Tree indexes'}
-            </div>
+                <div className="p-3 bg-[#080C14] rounded-lg border border-[#1C2636] font-mono tabular-nums text-[11px] text-emerald-300">
+                  {indexBenchmark?.speedup_factor || 'Running live SQLite B-Tree benchmark...'}
+                </div>
+              </>
+            )}
           </div>
         </div>
 
@@ -277,7 +304,7 @@ export const DatabaseSchemaView: React.FC<DatabaseSchemaViewProps> = ({
       <div className="bg-[#0D131F] border border-[#1C2636] rounded-xl p-5 sm:p-6 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
           <FileCode className="w-4 h-4 text-sky-400" />
-          <span>SQLite Mathematical Relations DDL (Zero-Setup Architecture)</span>
+          <span>SQLite Mathematical Relations DDL (Zero-Setup ACID WAL Architecture)</span>
         </div>
 
         <pre className="p-4 bg-[#080C14] rounded-xl border border-[#1C2636] font-mono text-xs text-slate-300 overflow-x-auto leading-relaxed">
@@ -287,6 +314,7 @@ CREATE TABLE cases (
     title TEXT NOT NULL,
     description TEXT,
     incident_type TEXT NOT NULL,
+    sample_logs TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -308,20 +336,22 @@ CREATE TABLE edges (
     id TEXT PRIMARY KEY,
     case_id TEXT NOT NULL,
     src TEXT NOT NULL,
-    rel TEXT NOT NULL CHECK(rel IN ('owns', 'contains', 'accessed', 'accessed_by', 'uses', 'triggered', 'connected_from', 'logged_into', 'modified', 'alias', 'happened_before', 'related_to')),
+    rel TEXT NOT NULL CHECK(LENGTH(TRIM(rel)) >= 1 AND LENGTH(TRIM(rel)) <= 64 AND rel NOT GLOB '*[^a-zA-Z0-9_-]*'),
     dst TEXT NOT NULL,
     t TEXT,
-    w REAL DEFAULT 1.0,
+    w REAL DEFAULT 1.0 CHECK(w IS NULL OR (w >= 0.0 AND w <= 1.0)),
     source_file TEXT DEFAULT 'evidence_manifest.log',
     added_at TEXT NOT NULL,
+    FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE,
     FOREIGN KEY (case_id, src) REFERENCES entities(case_id, id) ON DELETE CASCADE,
     FOREIGN KEY (case_id, dst) REFERENCES entities(case_id, id) ON DELETE CASCADE,
     UNIQUE(case_id, src, rel, dst, t)
 );
 
--- 4. B-Tree Indexes for logarithmic adjacency queries
+-- 4. B-Tree Indexes for logarithmic adjacency & audit queries
 CREATE INDEX idx_edges_case_src ON edges(case_id, src);
-CREATE INDEX idx_edges_case_dst ON edges(case_id, dst);`}
+CREATE INDEX idx_edges_case_dst ON edges(case_id, dst);
+CREATE INDEX idx_audit_case ON audit_logs(case_id, timestamp DESC);`}
         </pre>
       </div>
     </div>

@@ -42,13 +42,13 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+function buildFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
+): FirestoreErrorInfo {
   const current = auth?.currentUser;
-  const errInfo: FirestoreErrorInfo = {
+  return {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: current?.uid ?? null,
@@ -65,8 +65,26 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+function logFirestoreDegradedWarning(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): FirestoreErrorInfo {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
+  console.warn('Firestore sync deferred (SQLite remains authoritative):', JSON.stringify(errInfo));
+  return errInfo;
 }
 
 export function isFirebaseReady(): boolean {
@@ -77,6 +95,7 @@ export function isFirebaseReady(): boolean {
  * Ensures the signed-in Google user has a Firestore profile under /users/{uid}
  * and isolated private contact details under /users/{uid}/private/info.
  * Least privilege: non-bootstrapped accounts always start with role='viewer'.
+ * Resilient: offline, unconfigured, or permission-denied Firestore errors never break sign-in or SQLite.
  */
 export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
   const safeDisplayName = (fbUser.displayName || fbUser.email?.split('@')[0] || 'Forensic Analyst')
@@ -88,14 +107,17 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
     Boolean(fbUser.emailVerified) && safeEmail === BOOTSTRAPPED_ADMIN_EMAIL;
   const defaultRole: UserRole = isBootstrappedAdmin ? 'admin' : 'viewer';
 
-  if (!db) {
-    return {
-      id: fbUser.uid,
-      name: safeDisplayName,
-      email: safeEmail || 'google-user@forensics.local',
-      role: defaultRole,
-      created_at: new Date().toISOString(),
-    };
+  const fallbackUser: User = {
+    id: fbUser.uid,
+    name: safeDisplayName,
+    email: safeEmail || 'google-user@forensics.local',
+    role: defaultRole,
+    email_verified: Boolean(fbUser.emailVerified),
+    created_at: fbUser.metadata?.creationTime || new Date().toISOString(),
+  };
+
+  if (!db || !firebaseConfigured) {
+    return fallbackUser;
   }
 
   const profilePath = `users/${fbUser.uid}`;
@@ -129,7 +151,9 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
       });
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, profilePath);
+    // Gracefully degrade instead of throwing so offline/rules states never crash auth or local SQLite
+    logFirestoreDegradedWarning(error, OperationType.WRITE, profilePath);
+    return fallbackUser;
   }
 
   // Keep private path referenced for diagnostics without exposing PII publicly
@@ -140,8 +164,74 @@ export async function ensureUserProfile(fbUser: FirebaseUser): Promise<User> {
     name: resolvedName,
     email: safeEmail || 'google-user@forensics.local',
     role: resolvedRole,
+    email_verified: Boolean(fbUser.emailVerified),
     created_at: fbUser.metadata?.creationTime || new Date().toISOString(),
   };
+}
+
+/**
+ * Best-effort cloud mirror of a forensic case header into Firestore /cases/{caseId}
+ * strictly matching firestore.rules (verified Firebase investigator/admin owner only).
+ * Never throws or blocks local SQLite persistence when unconfigured, offline, or unauthenticated.
+ */
+export async function syncCaseHeaderToFirestoreSafe(params: {
+  id: string;
+  title: string;
+  description: string;
+  incidentType: string;
+}): Promise<{ synced: boolean; reason?: string }> {
+  if (!isFirebaseReady() || !db || !auth?.currentUser) {
+    return { synced: false, reason: 'firebase_not_active' };
+  }
+  const fbUser = auth.currentUser;
+  if (!fbUser.emailVerified) {
+    return { synced: false, reason: 'email_unverified' };
+  }
+
+  const safeId = params.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const safeTitle = params.title.trim().slice(0, 200);
+  const safeIncident = params.incidentType.trim().slice(0, 120);
+  const safeDesc = (params.description || '').trim().slice(0, 1000);
+  if (!safeId || safeTitle.length < 2 || safeIncident.length < 2) {
+    return { synced: false, reason: 'invalid_case_metadata' };
+  }
+
+  const casePath = `cases/${safeId}`;
+  try {
+    const caseRef = doc(db, 'cases', safeId);
+    const existing = await getDoc(caseRef);
+    if (existing.exists()) {
+      const prev = existing.data();
+      if (prev.ownerId !== fbUser.uid) {
+        return { synced: false, reason: 'different_owner' };
+      }
+      await setDoc(caseRef, {
+        id: safeId,
+        ownerId: prev.ownerId,
+        title: safeTitle,
+        description: safeDesc,
+        incidentType: safeIncident,
+        status: prev.status === 'review' || prev.status === 'closed' ? prev.status : 'open',
+        createdAt: prev.createdAt,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(caseRef, {
+        id: safeId,
+        ownerId: fbUser.uid,
+        title: safeTitle,
+        description: safeDesc,
+        incidentType: safeIncident,
+        status: 'open',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return { synced: true };
+  } catch (error) {
+    logFirestoreDegradedWarning(error, OperationType.WRITE, casePath);
+    return { synced: false, reason: 'firestore_unavailable_or_denied' };
+  }
 }
 
 export async function signInWithGoogleFirebase(): Promise<{ user?: User; error?: string }> {
@@ -181,5 +271,12 @@ export function subscribeFirebaseAuth(
   if (!auth) {
     return () => {};
   }
-  return onAuthStateChanged(auth, onUserChange);
+  try {
+    return onAuthStateChanged(auth, onUserChange, (error) => {
+      console.warn('Firebase auth observer note:', error?.message || error);
+    });
+  } catch (err) {
+    console.warn('Firebase auth subscription skipped:', err);
+    return () => {};
+  }
 }

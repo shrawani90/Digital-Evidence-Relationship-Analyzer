@@ -39,6 +39,8 @@ ALLOWED_REL_TYPES = (
     "alias", "happened_before", "related_to",
 )
 
+REL_IDENTIFIER_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
 # Constant-time dummy salt/hash used when an email is not found during login
 DUMMY_SALT = "00112233445566778899aabbccddeeff"
 DUMMY_HASH = "0" * 64
@@ -47,6 +49,34 @@ DUMMY_HASH = "0" * 64
 def normalize_email(email: str) -> str:
     """Canonical email normalization: trim whitespace and lowercase."""
     return (email or "").strip().lower()
+
+
+def normalize_relation_label(raw: Any) -> str:
+    """
+    Normalizes a forensic relation predicate into a valid snake_case identifier (1..64 chars).
+    Preserves all 24 canonical predicates as well as custom/document-scanned predicates
+    (e.g., exfiltrated_to, connected_to, staged, queried) without silently erasing them.
+    """
+    text = str(raw or "").strip().lower()
+    if not text:
+        return "related_to"
+    cleaned = re.sub(r"[\s\-]+", "_", text)
+    cleaned = re.sub(r"[^a-z0-9_]", "", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")[:64]
+    return cleaned if cleaned else "related_to"
+
+
+def normalize_entity_id(raw: Any) -> str:
+    """
+    Normalizes entity identifiers consistently across UI, SQLite FK constraints,
+    and SQL WITH RECURSIVE visited-path delimiter tracking (disallows '|' and spaces).
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"[\s|]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text[:100]
 
 
 def validate_password_policy(password: str) -> Tuple[bool, Optional[str]]:
@@ -67,8 +97,15 @@ def validate_password_policy(password: str) -> Tuple[bool, Optional[str]]:
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, timeout=15.0)
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 10000;")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+    except sqlite3.OperationalError:
+        # Fallback cleanly if filesystem does not support WAL (e.g., read-only or special mounts)
+        pass
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -91,144 +128,222 @@ def verify_password(password: str, salt: str, expected_hash: str) -> bool:
     computed_hash, _ = hash_password(password, salt)
     return secrets.compare_digest(computed_hash, expected_hash)
 
+def _migrate_edges_predicate_constraint(conn: sqlite3.Connection) -> None:
+    """
+    Safely upgrades legacy forensics.db files whose edges table used a narrow 24-verb
+    CHECK(rel IN (...)) list to the generalized snake_case predicate domain constraint,
+    preserving all existing rows and B-Tree indexes atomically.
+    """
+    cur = conn.cursor()
+    cur.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'edges';")
+    row = cur.fetchone()
+    if not row or not row["sql"]:
+        return
+    ddl = row["sql"]
+    if "CHECK(rel IN (" not in ddl:
+        return
+
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        cur.execute("BEGIN IMMEDIATE;")
+        cur.execute("""
+        CREATE TABLE edges_migrated (
+            id TEXT PRIMARY KEY,
+            case_id TEXT NOT NULL,
+            src TEXT NOT NULL,
+            rel TEXT NOT NULL CHECK(
+                LENGTH(TRIM(rel)) >= 1
+                AND LENGTH(TRIM(rel)) <= 64
+                AND rel NOT GLOB '*[^a-zA-Z0-9_-]*'
+            ),
+            dst TEXT NOT NULL,
+            t TEXT,
+            w REAL DEFAULT 1.0 CHECK(w IS NULL OR (w >= 0.0 AND w <= 1.0)),
+            source_file TEXT DEFAULT 'evidence_manifest.log',
+            added_at TEXT NOT NULL,
+            FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE,
+            FOREIGN KEY (case_id, src) REFERENCES entities(case_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (case_id, dst) REFERENCES entities(case_id, id) ON DELETE CASCADE,
+            UNIQUE(case_id, src, rel, dst, t)
+        );
+        """)
+        cur.execute("PRAGMA table_info(edges);")
+        existing_cols = {col[1] for col in cur.fetchall()}
+        t_expr = "t" if "t" in existing_cols else ("timestamp" if "timestamp" in existing_cols else "NULL")
+        src_file_expr = "COALESCE(source_file, 'evidence_manifest.log')" if "source_file" in existing_cols else "'evidence_manifest.log'"
+        added_at_expr = "COALESCE(added_at, '2026-03-01T00:00:00Z')" if "added_at" in existing_cols else "'2026-03-01T00:00:00Z'"
+
+        cur.execute(f"""
+        INSERT OR IGNORE INTO edges_migrated (id, case_id, src, rel, dst, t, w, source_file, added_at)
+        SELECT id, case_id, src, rel, dst, {t_expr},
+               CASE
+                   WHEN w IS NULL THEN 1.0
+                   WHEN w < 0.0 THEN 0.0
+                   WHEN w > 1.0 THEN 1.0
+                   ELSE w
+               END,
+               {src_file_expr},
+               {added_at_expr}
+        FROM edges;
+        """)
+        cur.execute("DROP TABLE edges;")
+        cur.execute("ALTER TABLE edges_migrated RENAME TO edges;")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_edges_case_src ON edges(case_id, src);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_edges_case_dst ON edges(case_id, dst);")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+
 def init_db():
     """Initializes tables with formal n-ary relation constraints, foreign keys, and indexes"""
     conn = get_connection()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    # 1. Users Table (Authentication, RBAC & Email Verification)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        salt TEXT NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('admin', 'investigator', 'viewer')),
-        email_verified INTEGER NOT NULL DEFAULT 0,
-        email_verified_at TEXT,
-        created_at TEXT NOT NULL
-    );
-    """)
+        # 1. Users Table (Authentication, RBAC & Email Verification)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            salt TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin', 'investigator', 'viewer')),
+            email_verified INTEGER NOT NULL DEFAULT 0,
+            email_verified_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        """)
 
-    # Safe forward migration for existing forensics.db files
-    cur.execute("PRAGMA table_info(users);")
-    user_cols = {row[1] for row in cur.fetchall()}
-    if "email_verified" not in user_cols:
-        cur.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;")
-        cur.execute("UPDATE users SET email_verified = 1 WHERE id IN ('usr_admin', 'usr_investigator', 'usr_viewer');")
-    if "email_verified_at" not in user_cols:
-        cur.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT;")
-        cur.execute("UPDATE users SET email_verified_at = created_at WHERE email_verified = 1 AND email_verified_at IS NULL;")
+        # Safe forward migration for existing forensics.db files
+        cur.execute("PRAGMA table_info(users);")
+        user_cols = {row[1] for row in cur.fetchall()}
+        if "email_verified" not in user_cols:
+            cur.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;")
+            cur.execute("UPDATE users SET email_verified = 1 WHERE id IN ('usr_admin', 'usr_investigator', 'usr_viewer');")
+        if "email_verified_at" not in user_cols:
+            cur.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT;")
+            cur.execute("UPDATE users SET email_verified_at = created_at WHERE email_verified = 1 AND email_verified_at IS NULL;")
 
-    # 1b. Single-use Email Verification Tokens Table (stores SHA-256 hash only)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS email_verification_tokens (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        token_hash TEXT UNIQUE NOT NULL,
-        expires_at INTEGER NOT NULL,
-        used_at TEXT,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-    """)
+        # 1b. Single-use Email Verification Tokens Table (stores SHA-256 hash only)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS email_verification_tokens (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            token_hash TEXT UNIQUE NOT NULL,
+            expires_at INTEGER NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        """)
 
-    # 2. Cases Table
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS cases (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        description TEXT,
-        incident_type TEXT NOT NULL,
-        sample_logs TEXT DEFAULT '',
-        created_at TEXT NOT NULL
-    );
-    """)
+        # 2. Cases Table
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS cases (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            incident_type TEXT NOT NULL,
+            sample_logs TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        """)
 
-    # Safe forward migration for cases.sample_logs on existing forensics.db files
-    cur.execute("PRAGMA table_info(cases);")
-    case_cols = {row[1] for row in cur.fetchall()}
-    if "sample_logs" not in case_cols:
-        cur.execute("ALTER TABLE cases ADD COLUMN sample_logs TEXT DEFAULT '';")
+        # Safe forward migration for cases.sample_logs on existing forensics.db files
+        cur.execute("PRAGMA table_info(cases);")
+        case_cols = {row[1] for row in cur.fetchall()}
+        if "sample_logs" not in case_cols:
+            cur.execute("ALTER TABLE cases ADD COLUMN sample_logs TEXT DEFAULT '';")
 
-    # 3. Entities Table: Entity set as subset of Universe U
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS entities (
-        id TEXT NOT NULL,
-        case_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        type TEXT NOT NULL CHECK(type IN ('person', 'device', 'file', 'account', 'event', 'ip')),
-        description TEXT,
-        metadata TEXT,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (case_id, id),
-        FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
-    );
-    """)
+        # 3. Entities Table: Entity set as subset of Universe U
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS entities (
+            id TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            type TEXT NOT NULL CHECK(type IN ('person', 'device', 'file', 'account', 'event', 'ip')),
+            description TEXT,
+            metadata TEXT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (case_id, id),
+            FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
+        );
+        """)
 
-    # 4. Edges Table: n-ary relation subset of (Entities × Predicates × Entities × Time × Weight × Provenance)
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS edges (
-        id TEXT PRIMARY KEY,
-        case_id TEXT NOT NULL,
-        src TEXT NOT NULL,
-        rel TEXT NOT NULL CHECK(rel IN ('owns', 'contains', 'accessed', 'accessed_by', 'uses', 
-                                        'triggered', 'connected_from', 'logged_into', 'modified', 
-                                        'transmitted_to', 'operates', 'downloaded', 'harvested_tokens_for', 
-                                        'authenticated_to', 'broadcasted', 'beacons_to', 'possesses', 
-                                        'deployed', 'routed_funds_to', 'deposited_in', 'connected_via', 
-                                        'alias', 'happened_before', 'related_to')),
-        dst TEXT NOT NULL,
-        t TEXT,
-        w REAL DEFAULT 1.0,
-        source_file TEXT DEFAULT 'evidence_manifest.log',
-        added_at TEXT NOT NULL,
-        FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE,
-        FOREIGN KEY (case_id, src) REFERENCES entities(case_id, id) ON DELETE CASCADE,
-        FOREIGN KEY (case_id, dst) REFERENCES entities(case_id, id) ON DELETE CASCADE,
-        UNIQUE(case_id, src, rel, dst, t)
-    );
-    """)
+        # 4. Edges Table: n-ary relation subset of (Entities × Predicates × Entities × Time × Weight × Provenance)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS edges (
+            id TEXT PRIMARY KEY,
+            case_id TEXT NOT NULL,
+            src TEXT NOT NULL,
+            rel TEXT NOT NULL CHECK(
+                LENGTH(TRIM(rel)) >= 1
+                AND LENGTH(TRIM(rel)) <= 64
+                AND rel NOT GLOB '*[^a-zA-Z0-9_-]*'
+            ),
+            dst TEXT NOT NULL,
+            t TEXT,
+            w REAL DEFAULT 1.0 CHECK(w IS NULL OR (w >= 0.0 AND w <= 1.0)),
+            source_file TEXT DEFAULT 'evidence_manifest.log',
+            added_at TEXT NOT NULL,
+            FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE,
+            FOREIGN KEY (case_id, src) REFERENCES entities(case_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (case_id, dst) REFERENCES entities(case_id, id) ON DELETE CASCADE,
+            UNIQUE(case_id, src, rel, dst, t)
+        );
+        """)
 
-    # 5. Chain of Custody Audit Log Table
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS audit_logs (
-        id TEXT PRIMARY KEY,
-        case_id TEXT,
-        user_id TEXT,
-        user_name TEXT,
-        user_role TEXT,
-        action TEXT NOT NULL,
-        target_type TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        details TEXT,
-        timestamp TEXT NOT NULL
-    );
-    """)
+        # Upgrade legacy edges table CHECK constraint if present
+        _migrate_edges_predicate_constraint(conn)
 
-    # 6. Indexes
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_edges_case_src ON edges(case_id, src);")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_edges_case_dst ON edges(case_id, dst);")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_entities_case ON entities(case_id);")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(timestamp DESC);")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_email_tokens_hash ON email_verification_tokens(token_hash);")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_verification_tokens(user_id);")
+        # 5. Chain of Custody Audit Log Table
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id TEXT PRIMARY KEY,
+            case_id TEXT,
+            user_id TEXT,
+            user_name TEXT,
+            user_role TEXT,
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            details TEXT,
+            timestamp TEXT NOT NULL
+        );
+        """)
 
-    conn.commit()
+        # 6. Indexes
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_edges_case_src ON edges(case_id, src);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_edges_case_dst ON edges(case_id, dst);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_entities_case ON entities(case_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(timestamp DESC);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_case ON audit_logs(case_id, timestamp DESC);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_email_tokens_hash ON email_verification_tokens(token_hash);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_verification_tokens(user_id);")
 
-    # Seed Default Users if none exist
-    cur.execute("SELECT COUNT(*) FROM users;")
-    if cur.fetchone()[0] == 0:
-        seed_default_users(conn)
+        conn.commit()
 
-    # Seed Default Cases if none exist
-    cur.execute("SELECT COUNT(*) FROM cases;")
-    if cur.fetchone()[0] == 0:
-        seed_default_cases(conn)
+        # Seed Default Users if none exist
+        cur.execute("SELECT COUNT(*) FROM users;")
+        if cur.fetchone()[0] == 0:
+            seed_default_users(conn)
 
-    conn.close()
+        # Seed Default Cases if none exist
+        cur.execute("SELECT COUNT(*) FROM cases;")
+        if cur.fetchone()[0] == 0:
+            seed_default_cases(conn)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def seed_default_users(conn: sqlite3.Connection):
     """Seeds default users representing the 3 RBAC roles (pre-verified for demo terminal access)"""
@@ -725,27 +840,33 @@ def change_user_password(user_id: str, old_password: str, new_password: str) -> 
 def log_audit_action(case_id: Optional[str], user_id: str, user_name: str, user_role: str, action: str, target_type: str, target_id: str, details: str = ""):
     """Inserts a forensic chain of custody record into audit_logs"""
     conn = get_connection()
-    cur = conn.cursor()
-    now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    cur.execute("""
-    INSERT INTO audit_logs (id, case_id, user_id, user_name, user_role, action, target_type, target_id, details, timestamp)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    """, (f"audit_{secrets.token_hex(6)}", case_id, user_id, user_name, user_role, action, target_type, target_id, details, now))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        cur.execute("""
+        INSERT INTO audit_logs (id, case_id, user_id, user_name, user_role, action, target_type, target_id, details, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """, (f"audit_{secrets.token_hex(6)}", case_id, user_id, user_name, user_role, action, target_type, target_id, details, now))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def get_audit_trail(case_id: Optional[str] = None, limit: int = 150) -> List[Dict[str, Any]]:
     """Fetches recent forensic chain-of-custody audit logs"""
     safe_limit = max(1, min(250, int(limit or 150)))
     conn = get_connection()
-    cur = conn.cursor()
-    if case_id:
-        cur.execute("SELECT * FROM audit_logs WHERE case_id = ? OR case_id IS NULL ORDER BY timestamp DESC LIMIT ?;", (case_id, safe_limit))
-    else:
-        cur.execute("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?;", (safe_limit,))
-    rows = [dict(r) for r in cur.fetchall()]
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        if case_id:
+            cur.execute("SELECT * FROM audit_logs WHERE case_id = ? OR case_id IS NULL ORDER BY timestamp DESC LIMIT ?;", (case_id, safe_limit))
+        else:
+            cur.execute("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ?;", (safe_limit,))
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
 
 def _canonical_demo_cases() -> List[Dict[str, Any]]:
     """Returns the 3 canonical forensic sample cases (matching frontend defaultCases.ts)."""
@@ -850,8 +971,13 @@ def _upsert_canonical_demo_cases(cur: sqlite3.Cursor) -> List[Dict[str, Any]]:
         created_at = case_spec["created_at"]
         cur.execute(
             """
-            INSERT OR REPLACE INTO cases (id, title, description, incident_type, sample_logs, created_at)
-            VALUES (?, ?, ?, ?, ?, ?);
+            INSERT INTO cases (id, title, description, incident_type, sample_logs, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                incident_type = excluded.incident_type,
+                sample_logs = excluded.sample_logs;
             """,
             (
                 cid,
@@ -1021,17 +1147,80 @@ def seed_demo_data(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def get_all_cases() -> List[Dict[str, Any]]:
     conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("""
-    SELECT c.*, 
-           (SELECT COUNT(*) FROM entities WHERE case_id = c.id) AS entity_count,
-           (SELECT COUNT(*) FROM edges WHERE case_id = c.id) AS relation_count
-    FROM cases c 
-    ORDER BY created_at DESC;
-    """)
-    rows = [dict(r) for r in cur.fetchall()]
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+        SELECT c.*,
+               (SELECT COUNT(*) FROM entities WHERE case_id = c.id) AS entity_count,
+               (SELECT COUNT(*) FROM edges WHERE case_id = c.id) AS relation_count
+        FROM cases c
+        ORDER BY created_at DESC;
+        """)
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_all_cases_full() -> List[Dict[str, Any]]:
+    """Returns all cases hydrated with their entities and relations for authoritative UI sync."""
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM cases ORDER BY created_at DESC;")
+        case_rows = [dict(r) for r in cur.fetchall()]
+        if not case_rows:
+            return []
+
+        cur.execute("SELECT * FROM entities ORDER BY case_id, id;")
+        entities_by_case: Dict[str, List[Dict[str, Any]]] = {}
+        for r in cur.fetchall():
+            e = dict(r)
+            meta: Dict[str, Any] = {}
+            if e.get("metadata"):
+                try:
+                    parsed = json.loads(e["metadata"])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except Exception:
+                    meta = {}
+            entities_by_case.setdefault(e["case_id"], []).append({
+                "id": e["id"],
+                "name": e["name"],
+                "type": e["type"],
+                "description": e.get("description") or "",
+                "timestamp": e.get("created_at") or "",
+                "metadata": meta,
+            })
+
+        cur.execute("SELECT * FROM edges ORDER BY case_id, id;")
+        relations_by_case: Dict[str, List[Dict[str, Any]]] = {}
+        for r in cur.fetchall():
+            d = dict(r)
+            relations_by_case.setdefault(d["case_id"], []).append({
+                "id": d["id"],
+                "source": d["src"],
+                "target": d["dst"],
+                "label": d["rel"],
+                "timestamp": d.get("t") or d.get("added_at") or "",
+                "confidence": float(d["w"]) if d.get("w") is not None else 1.0,
+            })
+
+        hydrated: List[Dict[str, Any]] = []
+        for c in case_rows:
+            cid = c["id"]
+            hydrated.append({
+                "id": cid,
+                "title": c["title"],
+                "incidentType": c.get("incident_type") or "Digital Forensic Investigation",
+                "description": c.get("description") or "",
+                "sampleLogs": c.get("sample_logs") or "",
+                "created_at": c.get("created_at") or "",
+                "entities": entities_by_case.get(cid, []),
+                "relations": relations_by_case.get(cid, []),
+            })
+        return hydrated
+    finally:
+        conn.close()
 
 
 def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1052,10 +1241,10 @@ def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     raw_entities = payload.get("entities") or []
     raw_relations = payload.get("relations") or []
-    if not isinstance(raw_entities, list) or len(raw_entities) > 100:
-        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Initial entities must be a list of at most 100 items."}
-    if not isinstance(raw_relations, list) or len(raw_relations) > 250:
-        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Initial relations must be a list of at most 250 items."}
+    if not isinstance(raw_entities, list) or len(raw_entities) > 200:
+        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Initial entities must be a list of at most 200 items."}
+    if not isinstance(raw_relations, list) or len(raw_relations) > 500:
+        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Initial relations must be a list of at most 500 items."}
 
     case_id = f"case_{int(time.time())}_{secrets.token_hex(3)}"
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
@@ -1065,9 +1254,9 @@ def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
     actor_role = str(payload.get("actor_role") or "investigator").strip()[:32]
 
     conn = get_connection()
-    cur = conn.cursor()
-
     try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE;")
         cur.execute(
             """
             INSERT INTO cases (id, title, description, incident_type, sample_logs, created_at)
@@ -1078,10 +1267,11 @@ def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
 
         persisted_entities: List[Dict[str, Any]] = []
         valid_entity_ids = set()
+        canonical_id_by_lower: Dict[str, str] = {}
         for idx, entity in enumerate(raw_entities):
             if not isinstance(entity, dict):
                 continue
-            eid = str(entity.get("id") or f"Entity_{idx + 1}").strip()[:100]
+            eid = normalize_entity_id(entity.get("id") or f"Entity_{idx + 1}")
             ename = str(entity.get("name") or "").strip()[:200]
             if not eid or not ename or eid in valid_entity_ids:
                 continue
@@ -1093,6 +1283,7 @@ def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
             ets = str(entity.get("timestamp") or now)[:64]
 
             valid_entity_ids.add(eid)
+            canonical_id_by_lower[eid.lower()] = eid
             cur.execute(
                 """
                 INSERT INTO entities (id, case_id, name, type, description, metadata, created_at)
@@ -1110,18 +1301,24 @@ def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
             })
 
         persisted_relations: List[Dict[str, Any]] = []
+        seen_tuples = set()
         for idx, rel in enumerate(raw_relations):
             if not isinstance(rel, dict):
                 continue
-            src = str(rel.get("source") or "").strip()
-            dst = str(rel.get("target") or "").strip()
-            if src not in valid_entity_ids or dst not in valid_entity_ids:
+            raw_src = normalize_entity_id(rel.get("source"))
+            raw_dst = normalize_entity_id(rel.get("target"))
+            src = raw_src if raw_src in valid_entity_ids else canonical_id_by_lower.get(raw_src.lower(), "")
+            dst = raw_dst if raw_dst in valid_entity_ids else canonical_id_by_lower.get(raw_dst.lower(), "")
+            if not src or not dst or src == dst:
                 continue
-            predicate = str(rel.get("label") or "related_to").strip()
-            if predicate not in ALLOWED_REL_TYPES:
-                predicate = "related_to"
-            rel_id = f"rel_{case_id}_{idx}_{secrets.token_hex(3)}"
+            predicate = normalize_relation_label(rel.get("label") or rel.get("relation"))
             rts = str(rel.get("timestamp") or now)[:64]
+            tuple_key = (src, predicate, dst, rts)
+            if tuple_key in seen_tuples:
+                continue
+            seen_tuples.add(tuple_key)
+
+            rel_id = f"rel_{case_id}_{idx}_{secrets.token_hex(3)}"
             try:
                 conf = float(rel.get("confidence", 0.95))
             except (TypeError, ValueError):
@@ -1166,10 +1363,10 @@ def create_case(payload: Dict[str, Any]) -> Dict[str, Any]:
         conn.commit()
     except Exception as err:
         conn.rollback()
-        conn.close()
         return {"status": "error", "code": "DB_ERROR", "message": f"Failed to persist new case: {err}"}
+    finally:
+        conn.close()
 
-    conn.close()
     return {
         "status": "success",
         "case": {
@@ -1261,7 +1458,7 @@ def clone_case(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def delete_case(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Deletes a forensic case from SQLite (cascading entities & edges) and logs DELETE_CASE."""
+    """Deletes a forensic case from SQLite (cascading entities & edges) atomically and logs DELETE_CASE."""
     case_id = str(payload.get("case_id") or "").strip()[:100]
     actor_id = str(payload.get("actor_id") or "usr_system").strip()[:80]
     actor_name = str(payload.get("actor_name") or "Authorized Investigator").strip()[:120]
@@ -1271,148 +1468,386 @@ def delete_case(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"status": "error", "code": "VALIDATION_ERROR", "message": "Case ID is required."}
 
     conn = get_connection()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE;")
 
-    cur.execute("SELECT id, title FROM cases WHERE id = ?;", (case_id,))
-    row = cur.fetchone()
+        cur.execute("SELECT id, title FROM cases WHERE id = ?;", (case_id,))
+        row = cur.fetchone()
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+        if row:
+            cur.execute("SELECT COUNT(*) FROM cases;")
+            total_cases = cur.fetchone()[0]
+            if total_cases <= 1:
+                conn.rollback()
+                return {
+                    "status": "error",
+                    "code": "LAST_CASE_PROTECTED",
+                    "message": "Cannot delete the last remaining forensic case in the database.",
+                }
+            case_title = row["title"]
+            cur.execute("DELETE FROM cases WHERE id = ?;", (case_id,))
+        else:
+            # Case may only have existed in client localStorage; still record authoritative audit trail
+            case_title = str(payload.get("case_title") or case_id).strip()[:120]
+
+        cur.execute(
+            """
+            INSERT INTO audit_logs (id, case_id, user_id, user_name, user_role, action, target_type, target_id, details, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                f"audit_{secrets.token_hex(6)}",
+                None,
+                actor_id,
+                actor_name,
+                actor_role,
+                "DELETE_CASE",
+                "case",
+                case_id,
+                f"Deleted forensic case '{case_title}' ({case_id}).",
+                now,
+            ),
+        )
+        conn.commit()
+    except Exception as err:
+        conn.rollback()
+        return {"status": "error", "code": "DB_ERROR", "message": f"Failed to delete case: {err}"}
+    finally:
+        conn.close()
+
+    return {"status": "success", "deleted_id": case_id, "title": case_title}
+
+
+def sync_case(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Atomically synchronizes a case's metadata, entities, and n-ary edges into SQLite.
+    Uses ON CONFLICT(id) DO UPDATE on cases and preserves custom snake_case relation predicates.
+    """
+    if not isinstance(payload, dict):
+        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Sync payload must be a JSON object."}
+
+    case_id = str(payload.get("case_id") or "").strip()[:100]
+    if not case_id:
+        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Case ID is required for synchronization."}
+
+    raw_entities = payload.get("entities")
+    raw_relations = payload.get("relations")
+    if raw_entities is None:
+        raw_entities = []
+    if raw_relations is None:
+        raw_relations = []
+    if not isinstance(raw_entities, list) or len(raw_entities) > 200:
+        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Entities must be a list of at most 200 items."}
+    if not isinstance(raw_relations, list) or len(raw_relations) > 500:
+        return {"status": "error", "code": "VALIDATION_ERROR", "message": "Relations must be a list of at most 500 items."}
+
+    case_title = str(payload.get("case_name") or payload.get("title") or "Custom Case").strip()[:200] or "Custom Case"
+    description = str(payload.get("description") or "").strip()[:1000]
+    incident_type = str(payload.get("incident_type") or payload.get("incidentType") or "Digital Forensic Investigation").strip()[:120]
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
-    if row:
-        cur.execute("SELECT COUNT(*) FROM cases;")
-        total_cases = cur.fetchone()[0]
-        if total_cases <= 1:
-            conn.close()
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE;")
+
+        cur.execute("SELECT created_at, sample_logs FROM cases WHERE id = ?;", (case_id,))
+        existing_case = cur.fetchone()
+        created_at = existing_case["created_at"] if existing_case else now
+        existing_logs = existing_case["sample_logs"] if existing_case and existing_case["sample_logs"] is not None else ""
+        if payload.get("sample_logs") is not None:
+            next_logs = str(payload.get("sample_logs"))[:20000]
+        elif payload.get("sampleLogs") is not None:
+            next_logs = str(payload.get("sampleLogs"))[:20000]
+        else:
+            next_logs = existing_logs
+
+        cur.execute(
+            """
+            INSERT INTO cases (id, title, description, incident_type, sample_logs, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                incident_type = excluded.incident_type,
+                sample_logs = excluded.sample_logs;
+            """,
+            (case_id, case_title, description, incident_type, next_logs, created_at),
+        )
+
+        # Replace entities & edges atomically within this IMMEDIATE transaction
+        cur.execute("DELETE FROM edges WHERE case_id = ?;", (case_id,))
+        cur.execute("DELETE FROM entities WHERE case_id = ?;", (case_id,))
+
+        strict_relations = bool(payload.get("strict_relations", False))
+
+        valid_entity_ids = set()
+        canonical_id_by_lower: Dict[str, str] = {}
+        persisted_entities: List[Dict[str, Any]] = []
+        for entity in raw_entities:
+            if not isinstance(entity, dict) or not entity.get("id") or not entity.get("name"):
+                continue
+            eid = normalize_entity_id(entity.get("id"))
+            ename = str(entity["name"]).strip()[:200]
+            if not eid or not ename or eid in valid_entity_ids:
+                continue
+            etype = str(entity.get("type") or "file").strip().lower()
+            if etype not in ALLOWED_ENTITY_TYPES:
+                etype = "file"
+            edesc = str(entity.get("description") or "").strip()[:500]
+            emeta = entity.get("metadata") if isinstance(entity.get("metadata"), dict) else {}
+            ets = str(entity.get("timestamp") or now)[:64]
+
+            valid_entity_ids.add(eid)
+            canonical_id_by_lower[eid.lower()] = eid
+            cur.execute(
+                """
+                INSERT INTO entities (id, case_id, name, type, description, metadata, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (eid, case_id, ename, etype, edesc, json.dumps(emeta), ets),
+            )
+            persisted_entities.append({
+                "id": eid,
+                "name": ename,
+                "type": etype,
+                "description": edesc,
+                "timestamp": ets,
+                "metadata": emeta,
+            })
+
+        persisted_relations: List[Dict[str, Any]] = []
+        dropped_relations: List[Dict[str, Any]] = []
+        skipped_relations = 0
+        seen_edge_ids = set()
+        seen_tuples = set()
+
+        for idx, rel in enumerate(raw_relations):
+            if not isinstance(rel, dict):
+                skipped_relations += 1
+                dropped_relations.append({"index": idx, "reason": "INVALID_RECORD"})
+                continue
+            raw_src = normalize_entity_id(rel.get("source"))
+            raw_dst = normalize_entity_id(rel.get("target"))
+            src = raw_src if raw_src in valid_entity_ids else canonical_id_by_lower.get(raw_src.lower(), "")
+            dst = raw_dst if raw_dst in valid_entity_ids else canonical_id_by_lower.get(raw_dst.lower(), "")
+            predicate = normalize_relation_label(rel.get("label") or rel.get("relation"))
+            if not src:
+                skipped_relations += 1
+                dropped_relations.append({"index": idx, "source": raw_src, "target": raw_dst, "label": predicate, "reason": "UNKNOWN_SOURCE"})
+                continue
+            if not dst:
+                skipped_relations += 1
+                dropped_relations.append({"index": idx, "source": src, "target": raw_dst, "label": predicate, "reason": "UNKNOWN_TARGET"})
+                continue
+            if src == dst:
+                skipped_relations += 1
+                dropped_relations.append({"index": idx, "source": src, "target": dst, "label": predicate, "reason": "SELF_LOOP"})
+                continue
+
+            rts = str(rel.get("timestamp") or now)[:64]
+            tuple_key = (src, predicate, dst, rts)
+            if tuple_key in seen_tuples:
+                skipped_relations += 1
+                dropped_relations.append({"index": idx, "source": src, "target": dst, "label": predicate, "reason": "DUPLICATE_TUPLE"})
+                continue
+            seen_tuples.add(tuple_key)
+
+            raw_rel_id = str(rel.get("id") or f"rel_{case_id}_{idx}_{secrets.token_hex(3)}").strip()[:100]
+            rel_id = raw_rel_id
+            if not rel_id or rel_id in seen_edge_ids:
+                rel_id = f"rel_{case_id}_{idx}_{secrets.token_hex(4)}"
+            # Avoid primary-key collision with edges belonging to OTHER cases
+            cur.execute("SELECT case_id FROM edges WHERE id = ?;", (rel_id,))
+            clash = cur.fetchone()
+            if clash and clash["case_id"] != case_id:
+                rel_id = f"rel_{case_id}_{idx}_{secrets.token_hex(4)}"
+            seen_edge_ids.add(rel_id)
+
+            raw_conf = rel.get("confidence") if rel.get("confidence") is not None else rel.get("weight", 1.0)
+            try:
+                conf = float(raw_conf) if raw_conf is not None else 1.0
+            except (TypeError, ValueError):
+                conf = 1.0
+            conf = max(0.0, min(1.0, conf))
+
+            cur.execute(
+                """
+                INSERT INTO edges (id, case_id, src, rel, dst, t, w, source_file, added_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (rel_id, case_id, src, predicate, dst, rts, conf, "evidence_manifest.log", now),
+            )
+            persisted_relations.append({
+                "id": rel_id,
+                "source": src,
+                "target": dst,
+                "label": predicate,
+                "confidence": conf,
+                "timestamp": rts,
+            })
+
+        if strict_relations and dropped_relations:
+            conn.rollback()
+            first = dropped_relations[0]
+            reason = first.get("reason", "INVALID_RELATION")
+            if reason == "UNKNOWN_SOURCE":
+                msg = f"Cannot save relation: source entity '{first.get('source')}' does not exist in case '{case_id}'."
+            elif reason == "UNKNOWN_TARGET":
+                msg = f"Cannot save relation: target entity '{first.get('target')}' does not exist in case '{case_id}'."
+            elif reason == "SELF_LOOP":
+                msg = f"Cannot link entity '{first.get('source')}' to itself. Choose two distinct entities."
+            elif reason == "DUPLICATE_TUPLE":
+                msg = f"Relation ({first.get('source')} --[{first.get('label')}]--> {first.get('target')}) already exists with the same timestamp."
+            else:
+                msg = "One or more relations failed validation and could not be saved."
             return {
                 "status": "error",
-                "code": "LAST_CASE_PROTECTED",
-                "message": "Cannot delete the last remaining forensic case in the database.",
+                "code": "VALIDATION_ERROR",
+                "message": msg,
+                "dropped_relations": dropped_relations,
             }
-        case_title = row["title"]
-        cur.execute("DELETE FROM cases WHERE id = ?;", (case_id,))
-    else:
-        # Case may only have existed in client localStorage; still record authoritative audit trail
-        case_title = str(payload.get("case_title") or case_id).strip()[:120]
 
-    cur.execute(
-        """
-        INSERT INTO audit_logs (id, case_id, user_id, user_name, user_role, action, target_type, target_id, details, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """,
-        (
-            f"audit_{secrets.token_hex(6)}",
-            None,
-            actor_id,
-            actor_name,
-            actor_role,
-            "DELETE_CASE",
-            "case",
-            case_id,
-            f"Deleted forensic case '{case_title}' ({case_id}).",
-            now,
-        ),
-    )
-    conn.commit()
-    conn.close()
-    return {"status": "success", "deleted_id": case_id, "title": case_title}
+        conn.commit()
+    except Exception as err:
+        conn.rollback()
+        return {"status": "error", "code": "DB_ERROR", "message": f"Failed to synchronize case {case_id}: {err}"}
+    finally:
+        conn.close()
+
+    return {
+        "status": "success",
+        "case_id": case_id,
+        "entity_count": len(persisted_entities),
+        "relation_count": len(persisted_relations),
+        "skipped_relations": skipped_relations,
+        "dropped_relations": dropped_relations,
+        "entities": persisted_entities,
+        "relations": persisted_relations,
+        "message": f"Case {case_id} synced into SQLite ({len(persisted_entities)} entities, {len(persisted_relations)} relations).",
+    }
+
 
 def get_case_data(case_id: str) -> Dict[str, Any]:
     conn = get_connection()
-    cur = conn.cursor()
-    
-    cur.execute("SELECT * FROM cases WHERE id = ?;", (case_id,))
-    case_row = cur.fetchone()
-    if not case_row:
+    try:
+        cur = conn.cursor()
+
+        cur.execute("SELECT * FROM cases WHERE id = ?;", (case_id,))
+        case_row = cur.fetchone()
+        if not case_row:
+            return {}
+
+        cur.execute("SELECT * FROM entities WHERE case_id = ? ORDER BY id;", (case_id,))
+        entities = []
+        for r in cur.fetchall():
+            e = dict(r)
+            if e.get("metadata"):
+                try:
+                    e["metadata"] = json.loads(e["metadata"])
+                except Exception:
+                    e["metadata"] = {}
+            entities.append(e)
+
+        cur.execute("SELECT * FROM edges WHERE case_id = ? ORDER BY id;", (case_id,))
+        edges = [dict(r) for r in cur.fetchall()]
+
+        return {
+            "case": dict(case_row),
+            "entities": entities,
+            "relations": edges
+        }
+    finally:
         conn.close()
-        return {}
 
-    cur.execute("SELECT * FROM entities WHERE case_id = ? ORDER BY id;", (case_id,))
-    entities = []
-    for r in cur.fetchall():
-        e = dict(r)
-        if e.get("metadata"):
-            try:
-                e["metadata"] = json.loads(e["metadata"])
-            except:
-                pass
-        entities.append(e)
-
-    cur.execute("SELECT * FROM edges WHERE case_id = ? ORDER BY id;", (case_id,))
-    edges = [dict(r) for r in cur.fetchall()]
-
-    conn.close()
-    return {
-        "case": dict(case_row),
-        "entities": entities,
-        "relations": edges
-    }
 
 def run_sql_recursive_transitive_closure(case_id: str) -> Dict[str, Any]:
-    """Computes Transitive Closure using SQL Fixed-Point Recursion (WITH RECURSIVE)"""
-    conn = get_connection()
-    cur = conn.cursor()
-
-    sql_query = """
-    WITH RECURSIVE transitive_closure(src, dst, hops, path) AS (
-        SELECT 
-            src, 
-            dst, 
-            1 AS hops, 
-            src || ' -> ' || dst AS path
-        FROM edges
-        WHERE case_id = ?
-
-        UNION
-
-        SELECT 
-            tc.src, 
-            e.dst, 
-            tc.hops + 1 AS hops, 
-            tc.path || ' -> ' || e.dst AS path
-        FROM transitive_closure tc
-        JOIN edges e ON tc.dst = e.src AND e.case_id = ?
-        WHERE tc.hops < 8 AND tc.path NOT LIKE '%' || e.dst || '%'
-    )
-    SELECT 
-        src, 
-        dst, 
-        MIN(hops) AS min_hops, 
-        path,
-        COUNT(*) AS alternate_paths_count
-    FROM transitive_closure
-    WHERE hops > 1
-    GROUP BY src, dst
-    ORDER BY min_hops, src, dst;
     """
+    Computes Transitive Closure using SQL Fixed-Point Recursion (WITH RECURSIVE).
+    Uses delimiter-wrapped INSTR() cycle detection (immune to SQL LIKE wildcards and
+    entity ID prefix collisions) and HAVING MIN(hops) >= 2 to match Roy-Warshall's
+    indirect relation closure E_SQL ≡ E_Warshall even on cyclic or shortcut graphs.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT sqlite_version() AS v;")
+        sqlite_ver = cur.fetchone()["v"]
 
-    t0 = time.perf_counter()
-    cur.execute(sql_query, (case_id, case_id))
-    rows = cur.fetchall()
-    elapsed_ms = (time.perf_counter() - t0) * 1000
+        cur.execute("SELECT COUNT(*) AS cnt FROM entities WHERE case_id = ?;", (case_id,))
+        entity_count = int(cur.fetchone()["cnt"] or 0)
+        max_hops = max(12, min(entity_count + 1, 32))
 
-    results = []
-    for r in rows:
-        results.append({
-            "source": r["src"],
-            "target": r["dst"],
-            "hops": r["min_hops"],
-            "path": r["path"].split(" -> "),
-            "explanation": f"SQL WITH RECURSIVE transitive proof: {r['src']} reaches {r['dst']} in {r['min_hops']} hops ({r['path']})"
-        })
+        sql_query = """
+        WITH RECURSIVE transitive_closure(src, dst, hops, path, visited) AS (
+            SELECT
+                src,
+                dst,
+                1 AS hops,
+                src || ' -> ' || dst AS path,
+                '|' || src || '|' || dst || '|' AS visited
+            FROM edges
+            WHERE case_id = ?
 
-    conn.close()
-    return {
-        "query_type": "SQL Recursive Common Table Expression (WITH RECURSIVE)",
-        "sql_engine": "SQLite 3.37 Relational Fixed-Point",
-        "elapsed_ms": round(elapsed_ms, 3),
-        "indirect_connections": results,
-        "count": len(results)
-    }
+            UNION
+
+            SELECT
+                tc.src,
+                e.dst,
+                tc.hops + 1 AS hops,
+                tc.path || ' -> ' || e.dst AS path,
+                tc.visited || e.dst || '|' AS visited
+            FROM transitive_closure tc
+            JOIN edges e ON tc.dst = e.src AND e.case_id = ?
+            WHERE tc.hops < ?
+              AND INSTR(tc.visited, '|' || e.dst || '|') = 0
+        )
+        SELECT
+            src,
+            dst,
+            MIN(hops) AS min_hops,
+            path,
+            COUNT(*) AS alternate_paths_count
+        FROM transitive_closure
+        WHERE src != dst
+        GROUP BY src, dst
+        HAVING MIN(hops) >= 2
+        ORDER BY min_hops, src, dst;
+        """
+
+        t0 = time.perf_counter()
+        cur.execute(sql_query, (case_id, case_id, max_hops))
+        rows = cur.fetchall()
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+
+        results = []
+        for r in rows:
+            results.append({
+                "source": r["src"],
+                "target": r["dst"],
+                "hops": r["min_hops"],
+                "path": r["path"].split(" -> "),
+                "explanation": f"SQL WITH RECURSIVE transitive proof: {r['src']} reaches {r['dst']} in {r['min_hops']} hops ({r['path']})"
+            })
+
+        return {
+            "query_type": "SQL Recursive Common Table Expression (WITH RECURSIVE)",
+            "sql_engine": f"SQLite {sqlite_ver} Relational Fixed-Point",
+            "elapsed_ms": round(elapsed_ms, 3),
+            "indirect_connections": results,
+            "count": len(results)
+        }
+    finally:
+        conn.close()
+
 
 def compare_sql_recursive_vs_warshall(case_id: str) -> Dict[str, Any]:
     """Formally compares SQL Recursive Query against Python Roy-Warshall algorithm"""
     case_data = get_case_data(case_id)
     if not case_data:
-        return {"status": "error", "message": f"Case {case_id} not found"}
+        return {"status": "error", "code": "NOT_FOUND", "message": f"Case '{case_id}' was not found in SQLite."}
 
     entities = case_data["entities"]
     edges_raw = case_data["relations"]
@@ -1433,7 +1868,10 @@ def compare_sql_recursive_vs_warshall(case_id: str) -> Dict[str, Any]:
     symmetric_diff = sql_pairs.symmetric_difference(warshall_pairs)
 
     return {
+        "status": "success",
         "case_id": case_id,
+        "entity_count": len(nodes),
+        "edge_count": len(edges),
         "mathematical_equivalence": are_identical,
         "equivalence_proof": (
             "MATHEMATICAL IDENTITY VERIFIED: E_SQL ≡ E_Warshall. "
@@ -1452,31 +1890,60 @@ def compare_sql_recursive_vs_warshall(case_id: str) -> Dict[str, Any]:
         }
     }
 
+
 def benchmark_sqlite_indexes() -> Dict[str, Any]:
     """Measures speed comparison: Indexed B-Tree lookups on (case_id, src) vs unindexed full table scan"""
     conn = get_connection()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    t0 = time.perf_counter()
-    for _ in range(50):
-        cur.execute("SELECT dst, rel FROM edges WHERE case_id = 'case-darkvault' AND src = 'PersonA';")
-        _ = cur.fetchall()
-    indexed_time_us = ((time.perf_counter() - t0) / 50) * 1_000_000
+        # Prefer canonical darkvault probe; dynamically fall back to any existing edge if deleted
+        cur.execute(
+            "SELECT case_id, src FROM edges WHERE case_id = ? AND src = ? LIMIT 1;",
+            ("case-darkvault", "PersonA"),
+        )
+        probe = cur.fetchone()
+        if not probe:
+            cur.execute("SELECT case_id, src FROM edges LIMIT 1;")
+            probe = cur.fetchone()
 
-    t0 = time.perf_counter()
-    for _ in range(50):
-        cur.execute("SELECT dst, rel FROM edges NOT INDEXED WHERE case_id = 'case-darkvault' AND src = 'PersonA';")
-        _ = cur.fetchall()
-    unindexed_time_us = ((time.perf_counter() - t0) / 50) * 1_000_000
+        if not probe:
+            return {
+                "indexed_lookup_us": 0.0,
+                "unindexed_scan_us": 0.0,
+                "speedup_factor": "No edges currently stored for B-Tree benchmark",
+                "explanation": "Add at least one relation or restore demo cases to benchmark idx_edges_case_src.",
+                "probe_case_id": None,
+                "probe_src": None,
+            }
 
-    conn.close()
-    speedup = round(unindexed_time_us / max(indexed_time_us, 0.001), 2)
-    return {
-        "indexed_lookup_us": round(indexed_time_us, 2),
-        "unindexed_scan_us": round(unindexed_time_us, 2),
-        "speedup_factor": f"{speedup}x faster with B-Tree indexes (idx_edges_case_src)",
-        "explanation": "B-Tree index provides O(log N) point lookup vs O(N) full relation scan."
-    }
+        target_case = probe["case_id"]
+        target_src = probe["src"]
+
+        t0 = time.perf_counter()
+        for _ in range(50):
+            cur.execute("SELECT dst, rel FROM edges WHERE case_id = ? AND src = ?;", (target_case, target_src))
+            _ = cur.fetchall()
+        indexed_time_us = ((time.perf_counter() - t0) / 50) * 1_000_000
+
+        t0 = time.perf_counter()
+        for _ in range(50):
+            cur.execute("SELECT dst, rel FROM edges NOT INDEXED WHERE case_id = ? AND src = ?;", (target_case, target_src))
+            _ = cur.fetchall()
+        unindexed_time_us = ((time.perf_counter() - t0) / 50) * 1_000_000
+
+        speedup = round(unindexed_time_us / max(indexed_time_us, 0.001), 2)
+        return {
+            "indexed_lookup_us": round(indexed_time_us, 2),
+            "unindexed_scan_us": round(unindexed_time_us, 2),
+            "speedup_factor": f"{speedup}x faster with B-Tree indexes (idx_edges_case_src)",
+            "explanation": "B-Tree index provides O(log N) point lookup vs O(N) full relation scan.",
+            "probe_case_id": target_case,
+            "probe_src": target_src,
+        }
+    finally:
+        conn.close()
+
 
 if __name__ == "__main__":
     init_db()
@@ -1524,6 +1991,8 @@ if __name__ == "__main__":
             print(json.dumps({"status": "success"}))
         elif cmd == "get_cases":
             print(json.dumps(get_all_cases(), indent=2))
+        elif cmd == "get_cases_full":
+            print(json.dumps(get_all_cases_full()))
         elif cmd == "get_case" and len(sys.argv) > 2:
             print(json.dumps(get_case_data(sys.argv[2]), indent=2))
         elif cmd == "compare" and len(sys.argv) > 2:
@@ -1543,94 +2012,13 @@ if __name__ == "__main__":
             p = json.loads(sys.stdin.read())
             print(json.dumps(seed_demo_data(p)))
         elif cmd == "sync":
-            conn = None
+            raw_body = sys.stdin.read()
             try:
-                payload = json.loads(sys.stdin.read())
-                case_id = str(payload.get("case_id", "case_custom")).strip()[:100] or "case_custom"
-                case_title = str(payload.get("case_name") or payload.get("title") or "Custom Case").strip()[:200]
-                now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-                conn = get_connection()
-                cur = conn.cursor()
-
-                cur.execute("SELECT created_at, sample_logs FROM cases WHERE id = ?;", (case_id,))
-                existing_case = cur.fetchone()
-                created_at = existing_case["created_at"] if existing_case else now
-                existing_logs = existing_case["sample_logs"] if existing_case and existing_case["sample_logs"] is not None else ""
-                next_logs = str(payload.get("sample_logs"))[:20000] if payload.get("sample_logs") is not None else existing_logs
-
-                cur.execute(
-                    "INSERT OR REPLACE INTO cases (id, title, description, incident_type, sample_logs, created_at) VALUES (?, ?, ?, ?, ?, ?);",
-                    (
-                        case_id,
-                        case_title,
-                        str(payload.get("description", ""))[:1000],
-                        str(payload.get("incident_type", "Digital Forensic Investigation"))[:120],
-                        next_logs,
-                        created_at,
-                    ),
-                )
-
-                # Replace entities & edges atomically for this case
-                cur.execute("DELETE FROM edges WHERE case_id = ?;", (case_id,))
-                cur.execute("DELETE FROM entities WHERE case_id = ?;", (case_id,))
-
-                valid_entity_ids = set()
-                for entity in payload.get("entities", []):
-                    if not isinstance(entity, dict) or not entity.get("id") or not entity.get("name"):
-                        continue
-                    eid = str(entity["id"]).strip()[:100]
-                    etype = entity.get("type", "file")
-                    if etype not in ALLOWED_ENTITY_TYPES:
-                        etype = "file"
-                    valid_entity_ids.add(eid)
-                    cur.execute(
-                        "INSERT OR REPLACE INTO entities (id, case_id, name, type, description, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?);",
-                        (
-                            eid,
-                            case_id,
-                            str(entity["name"]).strip()[:200],
-                            etype,
-                            str(entity.get("description", ""))[:500],
-                            json.dumps(entity.get("metadata", {})),
-                            str(entity.get("timestamp") or now)[:64],
-                        ),
-                    )
-
-                for idx, rel in enumerate(payload.get("relations", [])):
-                    if not isinstance(rel, dict):
-                        continue
-                    src = str(rel.get("source", "")).strip()
-                    dst = str(rel.get("target", "")).strip()
-                    if src not in valid_entity_ids or dst not in valid_entity_ids:
-                        continue
-                    predicate = str(rel.get("label", "related_to")).strip()
-                    if predicate not in ALLOWED_REL_TYPES:
-                        predicate = "related_to"
-                    rel_id = str(rel.get("id") or f"rel_{idx}_{secrets.token_hex(4)}").strip()[:100]
-                    cur.execute(
-                        "INSERT OR REPLACE INTO edges (id, case_id, src, rel, dst, t, w, source_file, added_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                        (
-                            rel_id,
-                            case_id,
-                            src,
-                            predicate,
-                            dst,
-                            str(rel.get("timestamp") or now)[:64],
-                            float(rel.get("confidence", 1.0)) if rel.get("confidence") is not None else 1.0,
-                            "evidence_manifest.log",
-                            now,
-                        ),
-                    )
-
-                conn.commit()
-                conn.close()
-                print(json.dumps({"status": "success", "message": f"Case {case_id} synced into SQLite database."}))
-            except Exception as err:
-                if conn:
-                    conn.rollback()
-                    conn.close()
-                print(json.dumps({"status": "error", "message": str(err)}), file=sys.stderr)
-                sys.exit(1)
+                payload = json.loads(raw_body) if raw_body.strip() else {}
+            except Exception as parse_err:
+                print(json.dumps({"status": "error", "code": "VALIDATION_ERROR", "message": f"Invalid JSON payload: {parse_err}"}))
+                sys.exit(0)
+            print(json.dumps(sync_case(payload)))
         else:
             print(json.dumps({"status": "unknown_command"}))
     else:

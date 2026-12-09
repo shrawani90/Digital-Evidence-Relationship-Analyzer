@@ -734,6 +734,27 @@ export const CharacterBuddy: React.FC<CharacterBuddyProps> = ({
             {/* Grounded Companion Response */}
             {!loading && response && (
               <div className="border-t border-[#1C2636] pt-3.5 space-y-4">
+                {response.model === 'deterministic-dsct-fallback' && (
+                  <div className="px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-700/50 flex items-center justify-between gap-2 text-[11px] text-amber-200">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="truncate" title="AI service is temporarily rate-limited (HTTP 429). Vera answered using live deterministic DSCT proofs.">
+                        Deterministic Proof Mode · AI rate-limited (429)
+                      </span>
+                    </div>
+                    {lastRequestArgs && (
+                      <button
+                        type="button"
+                        onClick={() => handleAskBuddy(lastRequestArgs)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-100 font-medium whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <RefreshCw className="w-2.5 h-2.5" />
+                        <span>Retry AI</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* Headline & Plain-Language Explanation */}
                 <div className="space-y-1.5">
                   <h4 className="text-sm font-semibold text-white tracking-tight">

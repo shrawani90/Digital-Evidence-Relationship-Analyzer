@@ -26,7 +26,21 @@ import {
   Crosshair,
   Sparkles,
   Layers,
+  Plus,
+  Link2,
+  ArrowLeftRight,
+  AlertCircle,
 } from 'lucide-react';
+import type { DbMutationResult, InitialEntityLinkInput } from './EvidenceDatabase';
+
+const GRAPH_PREDICATE_PRESETS: Record<EntityType, string[]> = {
+  person: ['owns', 'operates', 'accessed', 'logged_into', 'triggered', 'communicated_with'],
+  device: ['contains', 'connected_to', 'executed', 'authenticated_to', 'beacons_to', 'exfiltrated_to'],
+  file: ['accessed_by', 'executed', 'harvested_tokens_for', 'routed_funds_to', 'modified'],
+  account: ['authenticated_to', 'connected_from', 'deposited_in', 'transferred_to', 'uses'],
+  event: ['triggered', 'connected_to', 'exfiltrated_to', 'broadcasted'],
+  ip: ['connected_to', 'connected_from', 'beacons_to', 'communicated_with'],
+};
 
 interface GraphViewProps {
   entities: EvidenceEntity[];
@@ -34,7 +48,12 @@ interface GraphViewProps {
   indirectPaths: IndirectPath[];
   selectedEntityId: string | null;
   onSelectEntity: (id: string | null) => void;
-  onAddRelationClick?: () => void;
+  onAddEntity?: (
+    entity: EvidenceEntity,
+    initialLink?: InitialEntityLinkInput
+  ) => Promise<DbMutationResult> | void;
+  onAddRelation?: (relation: EvidenceRelation) => Promise<DbMutationResult> | void;
+  initialFocusPath?: { source: string; target?: string; nonce: number } | null;
   onExplainPath?: (path: { source: string; target: string; hops: number; path: string[] }) => void;
   onActivePathChange?: (path: ActiveGraphPathContext | null) => void;
   dsctHighlight?: DsctGraphHighlight | null;
@@ -379,6 +398,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
   indirectPaths,
   selectedEntityId,
   onSelectEntity,
+  onAddEntity,
+  onAddRelation,
+  initialFocusPath,
   onExplainPath,
   onActivePathChange,
   dsctHighlight,
@@ -400,7 +422,28 @@ export const GraphView: React.FC<GraphViewProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1180 : true
   );
   const hasUserAdjustedViewportRef = useRef<boolean>(false);
+  const hasUserDraggedNodeRef = useRef<boolean>(false);
+  const prevRelationKeyRef = useRef<string>('');
   const nodesRef = useRef<CanvasNode[]>([]);
+
+  // In-Graph Quick Add Entity & Quick Connect Path Modals
+  const [showQuickEntityModal, setShowQuickEntityModal] = useState<boolean>(false);
+  const [quickEntType, setQuickEntType] = useState<EntityType>('person');
+  const [quickEntId, setQuickEntId] = useState<string>('');
+  const [quickEntName, setQuickEntName] = useState<string>('');
+  const [quickEntDesc, setQuickEntDesc] = useState<string>('');
+  const [quickLinkEnabled, setQuickLinkEnabled] = useState<boolean>(true);
+  const [quickLinkDirection, setQuickLinkDirection] = useState<'outgoing' | 'incoming'>('outgoing');
+  const [quickLinkPeerId, setQuickLinkPeerId] = useState<string>('');
+  const [quickLinkPredicate, setQuickLinkPredicate] = useState<string>('owns');
+  const [quickEntError, setQuickEntError] = useState<string | null>(null);
+
+  const [showQuickLinkModal, setShowQuickLinkModal] = useState<boolean>(false);
+  const [quickRelSource, setQuickRelSource] = useState<string>('');
+  const [quickRelTarget, setQuickRelTarget] = useState<string>('');
+  const [quickRelLabel, setQuickRelLabel] = useState<string>('owns');
+  const [quickRelError, setQuickRelError] = useState<string | null>(null);
+  const [quickSaving, setQuickSaving] = useState<boolean>(false);
 
   // Pointer drag/pan refs to avoid jumpiness and distinguish drag from click
   const dragNodeRef = useRef<{
@@ -425,6 +468,14 @@ export const GraphView: React.FC<GraphViewProps> = ({
   }, [nodes]);
 
   const entityKey = useMemo(() => entities.map((e) => e.id).join('|'), [entities]);
+  const relationKey = useMemo(
+    () =>
+      relations
+        .map((r) => `${r.source}->${r.target}:${r.label}`)
+        .sort()
+        .join('|'),
+    [relations]
+  );
 
   // Fit graph cleanly into the visible container while preserving generous clearance above Vera & bottom overlays
   const fitToView = useCallback(
@@ -479,27 +530,46 @@ export const GraphView: React.FC<GraphViewProps> = ({
     [dsctHighlight, showIndirect, indirectPaths.length]
   );
 
-  // Recompute spacious layout when entity set changes
+  // Recompute spacious layout when entity set changes OR when edges change before manual node dragging
   useEffect(() => {
     const el = containerRef.current;
     const w = el?.clientWidth || 1080;
     const h = el?.clientHeight || 580;
+    const edgesChanged = prevRelationKeyRef.current !== '' && prevRelationKeyRef.current !== relationKey;
+    prevRelationKeyRef.current = relationKey;
 
     setNodes((prev) => {
       const prevIds = new Set(prev.map((n) => n.id));
       const sameSet = prev.length === entities.length && entities.every((e) => prevIds.has(e.id));
-      if (sameSet) {
+      if (sameSet && (!edgesChanged || hasUserDraggedNodeRef.current)) {
         return prev.map((n) => {
           const fresh = entities.find((e) => e.id === n.id);
           return fresh ? { ...n, name: fresh.name, type: fresh.type } : n;
         });
       }
       hasUserAdjustedViewportRef.current = false;
+      if (!sameSet) {
+        hasUserDraggedNodeRef.current = false;
+      }
       const next = computeSpaciousLayout(entities, relations, w, h);
       requestAnimationFrame(() => fitToView(next));
       return next;
     });
-  }, [entityKey, entities, relations, fitToView]);
+  }, [entityKey, relationKey, entities, relations, fitToView]);
+
+  // Apply external focus path (e.g. "View Path on Graph" from Evidence Database)
+  useEffect(() => {
+    if (!initialFocusPath) return;
+    setFilterType('all');
+    setSearchQuery('');
+    if (initialFocusPath.source && initialFocusPath.target) {
+      setPathStart(initialFocusPath.source);
+      setPathEnd(initialFocusPath.target);
+      onSelectEntity(initialFocusPath.source);
+    } else if (initialFocusPath.source) {
+      onSelectEntity(initialFocusPath.source);
+    }
+  }, [initialFocusPath, onSelectEntity]);
 
   // Auto-refit graph when side-panel / viewport container resizes before manual pan or zoom
   useEffect(() => {
@@ -535,6 +605,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       setShowIndirect(dsctHighlight.showIndirectOverride);
     }
     if (dsctHighlight.focusPath) {
+      setFilterType('all');
       setPathStart(dsctHighlight.focusPath.source);
       setPathEnd(dsctHighlight.focusPath.target);
     }
@@ -569,9 +640,141 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const w = el?.clientWidth || 1080;
     const h = el?.clientHeight || 580;
     hasUserAdjustedViewportRef.current = false;
+    hasUserDraggedNodeRef.current = false;
     const fresh = computeSpaciousLayout(entities, relations, w, h);
     setNodes(fresh);
     fitToView(fresh);
+  };
+
+  const openQuickEntityComposer = (presetType: EntityType = 'person') => {
+    setQuickEntType(presetType);
+    setQuickEntId('');
+    setQuickEntName('');
+    setQuickEntDesc('');
+    setQuickLinkEnabled(entities.length > 0);
+    setQuickLinkDirection('outgoing');
+    setQuickLinkPeerId(selectedEntityId || entities[0]?.id || '');
+    setQuickLinkPredicate(GRAPH_PREDICATE_PRESETS[presetType][0] || 'owns');
+    setQuickEntError(null);
+    setShowQuickEntityModal(true);
+  };
+
+  const openQuickLinkComposer = (src?: string, dst?: string) => {
+    const resolvedSrc = src || selectedEntityId || pathStart || entities[0]?.id || '';
+    const resolvedDst =
+      dst && dst !== resolvedSrc
+        ? dst
+        : pathEnd && pathEnd !== resolvedSrc
+        ? pathEnd
+        : entities.find((e) => e.id !== resolvedSrc)?.id || '';
+    const srcEnt = entities.find((e) => e.id === resolvedSrc);
+    setQuickRelSource(resolvedSrc);
+    setQuickRelTarget(resolvedDst);
+    setQuickRelLabel(srcEnt ? GRAPH_PREDICATE_PRESETS[srcEnt.type][0] : 'owns');
+    setQuickRelError(null);
+    setShowQuickLinkModal(true);
+  };
+
+  const handleQuickEntitySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddEntity) return;
+    setQuickEntError(null);
+    const normalizedId = quickEntId.trim().replace(/[\s|]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    const cleanName = quickEntName.trim();
+    if (!normalizedId || !cleanName) {
+      setQuickEntError('Entity identifier and display name are required.');
+      return;
+    }
+    if (entities.some((item) => item.id.toLowerCase() === normalizedId.toLowerCase())) {
+      setQuickEntError(`Entity ID "${normalizedId}" already exists in this case.`);
+      return;
+    }
+
+    let initialLink: InitialEntityLinkInput | undefined;
+    if (quickLinkEnabled && entities.length > 0) {
+      const cleanPred = quickLinkPredicate.trim();
+      if (!quickLinkPeerId) {
+        setQuickEntError('Choose an existing node to connect to, or uncheck "Connect into a path now".');
+        return;
+      }
+      if (!cleanPred) {
+        setQuickEntError('Enter a relation predicate label (e.g., owns, operates, connected_to).');
+        return;
+      }
+      initialLink = {
+        direction: quickLinkDirection,
+        peerEntityId: quickLinkPeerId,
+        label: cleanPred,
+      };
+    }
+
+    setQuickSaving(true);
+    try {
+      const res = await onAddEntity(
+        {
+          id: normalizedId,
+          name: cleanName,
+          type: quickEntType,
+          description: quickEntDesc.trim() || undefined,
+        },
+        initialLink
+      );
+      if (res && !res.ok) {
+        setQuickEntError(res.error || 'Unable to save entity to SQLite.');
+        return;
+      }
+      setShowQuickEntityModal(false);
+      setFilterType('all');
+      setSearchQuery('');
+      const createdId = res?.entityId || normalizedId;
+      onSelectEntity(createdId);
+      if (res?.relation) {
+        setPathStart(res.relation.source);
+        setPathEnd(res.relation.target);
+      }
+    } finally {
+      setQuickSaving(false);
+    }
+  };
+
+  const handleQuickLinkSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddRelation) return;
+    setQuickRelError(null);
+    const cleanLabel = quickRelLabel.trim();
+    if (!quickRelSource || !quickRelTarget || !cleanLabel) {
+      setQuickRelError('Source entity, target entity, and relation predicate are required.');
+      return;
+    }
+    if (quickRelSource === quickRelTarget) {
+      setQuickRelError('Source and target entities must be distinct.');
+      return;
+    }
+
+    setQuickSaving(true);
+    try {
+      const payload: EvidenceRelation = {
+        id: `rel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        source: quickRelSource,
+        target: quickRelTarget,
+        label: cleanLabel,
+        timestamp: new Date().toISOString(),
+        confidence: 0.95,
+      };
+      const res = await onAddRelation(payload);
+      if (res && !res.ok) {
+        setQuickRelError(res.error || 'Unable to save directed path to SQLite.');
+        return;
+      }
+      setShowQuickLinkModal(false);
+      setFilterType('all');
+      setSearchQuery('');
+      const savedRel = res?.relation || payload;
+      setPathStart(savedRel.source);
+      setPathEnd(savedRel.target);
+    } finally {
+      setQuickSaving(false);
+    }
   };
 
   // Filtered nodes
@@ -594,6 +797,12 @@ export const GraphView: React.FC<GraphViewProps> = ({
     () => findShortestDirectedPath(pathStart, pathEnd, entities, relations),
     [pathStart, pathEnd, entities, relations]
   );
+
+  // Detect if a reverse directed path exists when forward path is not found
+  const reversePathFound = useMemo(() => {
+    if (!activePath || activePath.found || !pathStart || !pathEnd) return false;
+    return Boolean(findShortestDirectedPath(pathEnd, pathStart, entities, relations)?.found);
+  }, [activePath, pathStart, pathEnd, entities, relations]);
 
   const isPathHighlightActive = Boolean(activePath && activePath.found);
 
@@ -631,7 +840,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
     return {
       outgoing: relations.filter((r) => r.source === selectedEntityId),
       incoming: relations.filter((r) => r.target === selectedEntityId),
-      indirect: indirectPaths.filter((p) => p.source === selectedEntityId),
+      indirect: indirectPaths.filter(
+        (p) => p.source === selectedEntityId || p.target === selectedEntityId
+      ),
     };
   }, [selectedEntityId, relations, indirectPaths]);
 
@@ -670,6 +881,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       const dy = e.clientY - drag.startClientY;
       if (!drag.moved && Math.hypot(dx, dy) > 4) {
         drag.moved = true;
+        hasUserDraggedNodeRef.current = true;
       }
       const world = clientToWorld(e.clientX, e.clientY);
       const nextX = world.x - drag.offsetX;
@@ -1020,8 +1232,8 @@ export const GraphView: React.FC<GraphViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Source-to-Target Path Selector + Indirect Closure Toggle */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        {/* Right: Source-to-Target Path Selector + Indirect Closure Toggle + Quick Add/Link */}
+        <div className="flex flex-wrap items-center gap-2">
           {/* Source-to-Target Path Selector (h-9) */}
           <div className="inline-flex items-center h-9 gap-1.5 px-2.5 bg-[#080C14] border border-[#1C2636] rounded-lg text-xs">
             <Route className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
@@ -1029,20 +1241,27 @@ export const GraphView: React.FC<GraphViewProps> = ({
             <select
               aria-label="Source entity"
               value={pathStart}
-              onChange={(e) => setPathStart(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPathStart(next);
+                if (next && filterType !== 'all') {
+                  const chosen = entities.find((ent) => ent.id === next);
+                  if (chosen && chosen.type !== filterType) setFilterType('all');
+                }
+              }}
               title={
                 pathStart
                   ? `Source entity: ${entities.find((e) => e.id === pathStart)?.name || pathStart}`
                   : 'Select source entity for shortest evidentiary path'
               }
-              className="h-7 bg-[#0D131F] border border-[#1C2636] rounded px-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 max-w-[140px] cursor-pointer"
+              className="h-7 bg-[#0D131F] border border-[#1C2636] rounded px-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 max-w-[148px] cursor-pointer"
             >
               <option value="" className="bg-[#0D131F] text-slate-400">
                 Source...
               </option>
               {entities.map((e) => (
                 <option key={e.id} value={e.id} className="bg-[#0D131F] text-slate-200">
-                  {e.name}
+                  {e.name} [{TYPE_CONFIG[e.type]?.shortLabel || e.type}]
                 </option>
               ))}
             </select>
@@ -1050,20 +1269,27 @@ export const GraphView: React.FC<GraphViewProps> = ({
             <select
               aria-label="Target entity"
               value={pathEnd}
-              onChange={(e) => setPathEnd(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPathEnd(next);
+                if (next && filterType !== 'all') {
+                  const chosen = entities.find((ent) => ent.id === next);
+                  if (chosen && chosen.type !== filterType) setFilterType('all');
+                }
+              }}
               title={
                 pathEnd
                   ? `Target entity: ${entities.find((e) => e.id === pathEnd)?.name || pathEnd}`
                   : 'Select target entity for shortest evidentiary path'
               }
-              className="h-7 bg-[#0D131F] border border-[#1C2636] rounded px-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 max-w-[140px] cursor-pointer"
+              className="h-7 bg-[#0D131F] border border-[#1C2636] rounded px-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 max-w-[148px] cursor-pointer"
             >
               <option value="" className="bg-[#0D131F] text-slate-400">
                 Target...
               </option>
               {entities.map((e) => (
                 <option key={e.id} value={e.id} className="bg-[#0D131F] text-slate-200">
-                  {e.name}
+                  {e.name} [{TYPE_CONFIG[e.type]?.shortLabel || e.type}]
                 </option>
               ))}
             </select>
@@ -1081,6 +1307,36 @@ export const GraphView: React.FC<GraphViewProps> = ({
               </button>
             )}
           </div>
+
+          {/* Quick Add Person/Device Entity & Connect Path Controls */}
+          {(onAddEntity || onAddRelation) && (
+            <div className="inline-flex items-center h-9 rounded-lg border border-[#1C2636] bg-[#080C14] overflow-hidden">
+              {onAddEntity && (
+                <button
+                  type="button"
+                  onClick={() => openQuickEntityComposer('person')}
+                  className="inline-flex items-center h-full gap-1.5 px-2.5 text-xs font-medium text-slate-200 hover:text-white hover:bg-[#141E30] transition-colors whitespace-nowrap"
+                  title="Add a new Person, Device, or other evidence entity (with optional initial path)"
+                >
+                  <Plus className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Add Entity</span>
+                </button>
+              )}
+              {onAddRelation && entities.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => openQuickLinkComposer(pathStart || selectedEntityId || undefined, pathEnd || undefined)}
+                  className={`inline-flex items-center h-full gap-1.5 px-2.5 text-xs font-medium text-cyan-200 hover:text-white hover:bg-[#141E30] transition-colors whitespace-nowrap ${
+                    onAddEntity ? 'border-l border-[#1C2636]' : ''
+                  }`}
+                  title="Connect two entities with a directed forensic relationship edge"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Connect Path</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Toggle Transitive Closure Links (h-9) + Smart/All Hop Label Mode */}
           <div className="inline-flex items-center h-9 rounded-lg border border-[#1C2636] bg-[#080C14] overflow-hidden">
@@ -1601,6 +1857,32 @@ export const GraphView: React.FC<GraphViewProps> = ({
                 <span>Explain Path</span>
               </button>
             )}
+            {!activePath.found && reversePathFound && (
+              <button
+                type="button"
+                onClick={() => {
+                  const prevStart = pathStart;
+                  setPathStart(pathEnd);
+                  setPathEnd(prevStart);
+                }}
+                className="h-7 px-2.5 rounded-lg bg-[#162033] hover:bg-[#1E2C47] border border-[#2A3B58] text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors"
+                title="A directed path exists in the reverse direction — click to swap Source and Target"
+              >
+                <ArrowLeftRight className="w-3 h-3 text-cyan-400" />
+                <span>Swap</span>
+              </button>
+            )}
+            {!activePath.found && onAddRelation && (
+              <button
+                type="button"
+                onClick={() => openQuickLinkComposer(pathStart, pathEnd)}
+                className="h-7 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors"
+                title={`Connect ${pathStart} directly to ${pathEnd} in SQLite`}
+              >
+                <Link2 className="w-3 h-3" />
+                <span>Link Directly</span>
+              </button>
+            )}
             <button
               onClick={() => {
                 setPathStart('');
@@ -1754,24 +2036,37 @@ export const GraphView: React.FC<GraphViewProps> = ({
             </button>
           </div>
 
-          {/* Quick Path Endpoint Actions */}
-          <div className="grid grid-cols-2 gap-2 pt-3 pb-3 border-b border-[#1C2636]">
-            <button
-              onClick={() => setPathStart(selectedEntity.id)}
-              title={`Set ${selectedEntity.name} as shortest-path source`}
-              className="h-8 px-2.5 rounded-lg bg-[#121A29] hover:bg-[#1A2438] border border-[#1C2636] text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
-            >
-              <Crosshair className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Set Source</span>
-            </button>
-            <button
-              onClick={() => setPathEnd(selectedEntity.id)}
-              title={`Set ${selectedEntity.name} as shortest-path target`}
-              className="h-8 px-2.5 rounded-lg bg-[#121A29] hover:bg-[#1A2438] border border-[#1C2636] text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
-            >
-              <Route className="w-3.5 h-3.5 text-sky-400" />
-              <span>Set Target</span>
-            </button>
+          {/* Quick Path Endpoint & Direct Link Actions */}
+          <div className="space-y-2 pt-3 pb-3 border-b border-[#1C2636]">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => setPathStart(selectedEntity.id)}
+                title={`Set ${selectedEntity.name} as shortest-path source`}
+                className="h-8 px-2.5 rounded-lg bg-[#121A29] hover:bg-[#1A2438] border border-[#1C2636] text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Crosshair className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Set Source</span>
+              </button>
+              <button
+                onClick={() => setPathEnd(selectedEntity.id)}
+                title={`Set ${selectedEntity.name} as shortest-path target`}
+                className="h-8 px-2.5 rounded-lg bg-[#121A29] hover:bg-[#1A2438] border border-[#1C2636] text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Route className="w-3.5 h-3.5 text-sky-400" />
+                <span>Set Target</span>
+              </button>
+            </div>
+            {onAddRelation && entities.length > 1 && (
+              <button
+                type="button"
+                onClick={() => openQuickLinkComposer(selectedEntity.id)}
+                title={`Add a directed relationship edge starting from or arriving at ${selectedEntity.name}`}
+                className="w-full h-8 px-3 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/50 text-indigo-200 hover:text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Link2 className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Connect Path from/to Node</span>
+              </button>
+            )}
           </div>
 
           <div className="mt-3 space-y-4 text-xs">
@@ -1866,7 +2161,9 @@ export const GraphView: React.FC<GraphViewProps> = ({
                       className="w-full text-left p-2.5 rounded-lg bg-[#121024] border border-violet-800/40 hover:border-violet-500/70 transition-colors"
                     >
                       <div className="flex items-center justify-between text-violet-200 font-medium">
-                        <span className="font-mono truncate" title={p.target}>→ {p.target}</span>
+                        <span className="font-mono truncate" title={`${p.source} → ${p.target}`}>
+                          {p.source === selectedEntity.id ? `→ ${p.target}` : `${p.source} →`}
+                        </span>
                         <span className="font-mono tabular-nums text-[10px] text-violet-400 shrink-0 ml-2">
                           +{p.hops} hops
                         </span>
@@ -1898,6 +2195,344 @@ export const GraphView: React.FC<GraphViewProps> = ({
             )}
           </div>
         </aside>
+      )}
+
+      {/* Quick Add Entity (+ Optional Initial Path) Modal */}
+      {showQuickEntityModal && (
+        <div
+          data-graph-interactive="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 select-text"
+        >
+          <div className="bg-[#0D131F] border border-[#1C2636] rounded-xl p-5 sm:p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#1C2636]">
+              <h3 className="font-semibold text-white text-base">
+                Add Evidence Entity & Connect Path
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowQuickEntityModal(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {quickEntError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-950/45 border border-rose-700/60 text-xs text-rose-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{quickEntError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleQuickEntitySubmit} className="space-y-3.5 text-xs">
+              <div>
+                <label className="block text-slate-300 font-medium mb-1.5">Entity Category (DSCT Set)</label>
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                  {(['person', 'device', 'file', 'account', 'event', 'ip'] as EntityType[]).map((t) => {
+                    const cfg = TYPE_CONFIG[t];
+                    const active = quickEntType === t;
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => {
+                          setQuickEntType(t);
+                          setQuickLinkPredicate(GRAPH_PREDICATE_PRESETS[t][0] || 'accessed');
+                        }}
+                        className={`h-8 px-2 rounded-lg text-[11px] font-medium border transition-colors ${
+                          active
+                            ? 'bg-[#1A2438] border-indigo-500/70 text-white'
+                            : 'bg-[#080C14] border-[#1C2636] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {cfg.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1.5">Unique ID</label>
+                  <input
+                    type="text"
+                    placeholder={quickEntType === 'device' ? 'e.g., Workstation_02' : 'e.g., Person_C'}
+                    value={quickEntId}
+                    onChange={(e) => setQuickEntId(e.target.value)}
+                    required
+                    className="w-full h-9 bg-[#080C14] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 font-mono focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-300 font-medium mb-1.5">Display Name</label>
+                  <input
+                    type="text"
+                    placeholder={quickEntType === 'device' ? 'e.g., MacBook Pro CFO-02' : 'e.g., Person C (Charlie)'}
+                    value={quickEntName}
+                    onChange={(e) => setQuickEntName(e.target.value)}
+                    required
+                    className="w-full h-9 bg-[#080C14] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1.5">Notes (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="Role, hostname, IP, badge, or observed behavior..."
+                  value={quickEntDesc}
+                  onChange={(e) => setQuickEntDesc(e.target.value)}
+                  className="w-full h-9 bg-[#080C14] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 focus:outline-none"
+                />
+              </div>
+
+              {entities.length > 0 && (
+                <div className="rounded-lg border border-[#1C2636] bg-[#080C14] p-3 space-y-2.5">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                    <span className="flex items-center gap-2 font-medium text-indigo-200">
+                      <Link2 className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>Connect into a directed path immediately</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={quickLinkEnabled}
+                      onChange={(e) => setQuickLinkEnabled(e.target.checked)}
+                      className="rounded border-slate-600 bg-[#0D131F] text-indigo-500 focus:ring-indigo-500"
+                    />
+                  </label>
+
+                  {quickLinkEnabled && (
+                    <div className="space-y-2.5 pt-2 border-t border-[#162032]">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setQuickLinkDirection('outgoing')}
+                          className={`h-8 px-2 rounded-md text-[11px] font-medium border transition-colors ${
+                            quickLinkDirection === 'outgoing'
+                              ? 'bg-[#1A2438] border-indigo-500/60 text-white'
+                              : 'bg-[#0D131F] border-[#1C2636] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          New {TYPE_CONFIG[quickEntType].shortLabel} → Existing
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQuickLinkDirection('incoming')}
+                          className={`h-8 px-2 rounded-md text-[11px] font-medium border transition-colors ${
+                            quickLinkDirection === 'incoming'
+                              ? 'bg-[#1A2438] border-indigo-500/60 text-white'
+                              : 'bg-[#0D131F] border-[#1C2636] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Existing → New {TYPE_CONFIG[quickEntType].shortLabel}
+                        </button>
+                      </div>
+
+                      <div>
+                        <label className="block text-slate-400 mb-1">
+                          {quickLinkDirection === 'outgoing' ? 'Target Existing Node (v)' : 'Source Existing Node (u)'}
+                        </label>
+                        <select
+                          value={quickLinkPeerId}
+                          onChange={(e) => setQuickLinkPeerId(e.target.value)}
+                          className="w-full h-9 bg-[#0D131F] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 focus:outline-none"
+                        >
+                          <option value="">Select existing entity...</option>
+                          {entities.map((ent) => (
+                            <option key={ent.id} value={ent.id}>
+                              {ent.name} ({ent.id}) [{TYPE_CONFIG[ent.type]?.shortLabel || ent.type}]
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-slate-400 mb-1">Relation Predicate (R)</label>
+                        <input
+                          type="text"
+                          value={quickLinkPredicate}
+                          onChange={(e) => setQuickLinkPredicate(e.target.value)}
+                          placeholder="e.g., owns, operates, accessed, connected_to"
+                          className="w-full h-9 bg-[#0D131F] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 font-mono focus:outline-none"
+                        />
+                        <div className="flex flex-wrap gap-1 mt-1.5">
+                          {(GRAPH_PREDICATE_PRESETS[quickEntType] || GRAPH_PREDICATE_PRESETS.person).map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setQuickLinkPredicate(preset)}
+                              className={`px-2 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                                quickLinkPredicate === preset
+                                  ? 'bg-indigo-600/25 border-indigo-500/60 text-indigo-200'
+                                  : 'bg-[#0D131F] border-[#1C2636] text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-[#1C2636]">
+                <button
+                  type="button"
+                  onClick={() => setShowQuickEntityModal(false)}
+                  className="h-9 px-3.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-[#121A29] transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={quickSaving}
+                  className="h-9 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium transition-colors"
+                >
+                  {quickSaving
+                    ? 'Saving...'
+                    : quickLinkEnabled && quickLinkPeerId
+                    ? 'Save & Connect Path'
+                    : 'Save Entity'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Connect Directed Path Modal */}
+      {showQuickLinkModal && (
+        <div
+          data-graph-interactive="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 select-text"
+        >
+          <div className="bg-[#0D131F] border border-[#1C2636] rounded-xl p-5 sm:p-6 max-w-md w-full shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-[#1C2636]">
+              <h3 className="font-semibold text-white text-base">Connect Directed Path (u → v)</h3>
+              <button
+                type="button"
+                onClick={() => setShowQuickLinkModal(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {quickRelError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-950/45 border border-rose-700/60 text-xs text-rose-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{quickRelError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleQuickLinkSubmit} className="space-y-3.5 text-xs">
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-slate-300 font-medium">Source Entity (u)</label>
+                  {(quickRelSource || quickRelTarget) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prev = quickRelSource;
+                        setQuickRelSource(quickRelTarget);
+                        setQuickRelTarget(prev);
+                      }}
+                      className="text-[11px] font-medium text-indigo-300 hover:text-indigo-200 inline-flex items-center gap-1"
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      <span>Swap u ↔ v</span>
+                    </button>
+                  )}
+                </div>
+                <select
+                  value={quickRelSource}
+                  onChange={(e) => setQuickRelSource(e.target.value)}
+                  required
+                  className="w-full h-9 bg-[#080C14] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 focus:outline-none"
+                >
+                  <option value="">Select Source Entity...</option>
+                  {entities.map((ent) => (
+                    <option key={ent.id} value={ent.id}>
+                      {ent.name} ({ent.id}) [{TYPE_CONFIG[ent.type]?.shortLabel || ent.type}]
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1.5">Relation Predicate (R)</label>
+                <input
+                  type="text"
+                  value={quickRelLabel}
+                  onChange={(e) => setQuickRelLabel(e.target.value)}
+                  placeholder="e.g., owns, operates, accessed, connected_to"
+                  required
+                  className="w-full h-9 bg-[#080C14] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 font-mono focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1 mt-1.5">
+                  {(
+                    GRAPH_PREDICATE_PRESETS[
+                      entities.find((ent) => ent.id === quickRelSource)?.type || 'person'
+                    ] || GRAPH_PREDICATE_PRESETS.person
+                  ).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setQuickRelLabel(preset)}
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                        quickRelLabel === preset
+                          ? 'bg-indigo-600/25 border-indigo-500/60 text-indigo-200'
+                          : 'bg-[#080C14] border-[#1C2636] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1.5">Target Entity (v)</label>
+                <select
+                  value={quickRelTarget}
+                  onChange={(e) => setQuickRelTarget(e.target.value)}
+                  required
+                  className="w-full h-9 bg-[#080C14] border border-[#1C2636] focus:border-indigo-500/70 rounded-lg px-3 text-slate-200 focus:outline-none"
+                >
+                  <option value="">Select Target Entity...</option>
+                  {entities
+                    .filter((ent) => ent.id !== quickRelSource)
+                    .map((ent) => (
+                      <option key={ent.id} value={ent.id}>
+                        {ent.name} ({ent.id}) [{TYPE_CONFIG[ent.type]?.shortLabel || ent.type}]
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-[#1C2636]">
+                <button
+                  type="button"
+                  onClick={() => setShowQuickLinkModal(false)}
+                  className="h-9 px-3.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-[#121A29] transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={quickSaving}
+                  className="h-9 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium transition-colors"
+                >
+                  {quickSaving ? 'Connecting...' : 'Establish Directed Path'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

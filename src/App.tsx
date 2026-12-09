@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   EvidenceEntity,
   EvidenceRelation,
@@ -17,7 +17,7 @@ import {
   DsctGraphHighlight,
 } from './types';
 import { DEFAULT_CASES } from './data/defaultCases';
-import { requestDSCTAnalysis } from './services/dsctClient';
+import { requestDSCTAnalysis, computeImmediateIndirectPaths } from './services/dsctClient';
 import {
   getStoredUser,
   getStoredToken,
@@ -37,6 +37,8 @@ import {
   switchDemoRoleAccount,
   recordCaseExportAudit,
   seedDemoDataOnServer,
+  fetchCasesFromServer,
+  syncCaseToServer,
   GUEST_VIEWER_USER,
 } from './services/authService';
 import {
@@ -47,10 +49,15 @@ import {
   subscribeFirebaseAuth,
   ensureUserProfile,
   signOutFirebase,
+  syncCaseHeaderToFirestoreSafe,
 } from './services/firestoreService';
 import { Header, ActiveTab, DemoRoleTarget } from './components/Header';
 import { GraphView } from './components/GraphView';
-import { EvidenceDatabase } from './components/EvidenceDatabase';
+import {
+  EvidenceDatabase,
+  DbMutationResult,
+  InitialEntityLinkInput,
+} from './components/EvidenceDatabase';
 import { SetTheoryView } from './components/SetTheoryView';
 import { RelationsFunctionsView } from './components/RelationsFunctionsView';
 import { AutomataView } from './components/AutomataView';
@@ -74,6 +81,15 @@ const STORAGE_KEY_CASE = 'dsct_forensics_active_case_id';
 const STORAGE_KEY_ENTITIES = 'dsct_forensics_entities';
 const STORAGE_KEY_RELATIONS = 'dsct_forensics_relations';
 const STORAGE_KEY_CASES_LIST = 'dsct_forensics_cases_list';
+
+function normalizeEntityIdClient(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[\s|]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 100);
+}
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User>(() => getStoredUser());
@@ -196,6 +212,11 @@ export default function App() {
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
   const [aiExplainSeed, setAiExplainSeed] = useState<AiExplainRequestSeed | null>(null);
   const [activeGraphPath, setActiveGraphPath] = useState<ActiveGraphPathContext | null>(null);
+  const [graphFocusPath, setGraphFocusPath] = useState<{
+    source: string;
+    target?: string;
+    nonce: number;
+  } | null>(null);
   const [dsctHighlight, setDsctHighlight] = useState<DsctGraphHighlight | null>(null);
   const [relationsContext, setRelationsContext] = useState<RelationsLiveContext>({
     subTab: 'warshall',
@@ -228,6 +249,62 @@ export default function App() {
   const [isTestsOpen, setIsTestsOpen] = useState<boolean>(false);
   const [isDemoOpen, setIsDemoOpen] = useState<boolean>(false);
   const [isLimitationsOpen, setIsLimitationsOpen] = useState<boolean>(false);
+  const [dbDataVersion, setDbDataVersion] = useState<number>(0);
+
+  // Refs to prevent stale React closures during rapid entity+path mutations and prevent async races
+  const latestStateRef = useRef({
+    activeCaseId,
+    entities,
+    relations,
+    logsText,
+    cases,
+  });
+  latestStateRef.current = { activeCaseId, entities, relations, logsText, cases };
+
+  const hasUserMutatedRef = useRef<boolean>(false);
+  const dsctRequestSeqRef = useRef<number>(0);
+
+  // Hydrate cases authoritatively from SQLite on initial mount so UI stays synchronized with forensics.db
+  useEffect(() => {
+    let cancelled = false;
+    const hydrateCasesFromSqlite = async () => {
+      const res = await fetchCasesFromServer();
+      if (cancelled || hasUserMutatedRef.current || !res.success || !res.cases || res.cases.length === 0) return;
+
+      const serverCases: CaseStudy[] = res.cases.map((c) => ({
+        id: c.id,
+        title: c.title,
+        incidentType: c.incidentType,
+        description: c.description,
+        sampleLogs: c.sampleLogs || '',
+        entities: Array.isArray(c.entities) ? c.entities : [],
+        relations: Array.isArray(c.relations) ? c.relations : [],
+      }));
+
+      setCases(serverCases);
+      const savedId = localStorage.getItem(STORAGE_KEY_CASE);
+      const matched = serverCases.find((c) => c.id === savedId) || serverCases[0];
+      if (matched) {
+        latestStateRef.current = {
+          activeCaseId: matched.id,
+          entities: matched.entities,
+          relations: matched.relations,
+          logsText: matched.sampleLogs || '',
+          cases: serverCases,
+        };
+        setActiveCaseId(matched.id);
+        setEntities(matched.entities);
+        setRelations(matched.relations);
+        setLogsText(matched.sampleLogs || '');
+      }
+      setDbDataVersion((v) => v + 1);
+    };
+
+    void hydrateCasesFromSqlite();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Save state to LocalStorage
   useEffect(() => {
@@ -239,49 +316,79 @@ export default function App() {
     } catch {}
   }, [activeCaseId, entities, relations, cases]);
 
-  // Sync to SQLite in background (only when authenticated with Investigator/Admin Bearer token)
-  const syncToSqlite = useCallback(
-    async (caseId: string, currentEntities: EvidenceEntity[], currentRelations: EvidenceRelation[]) => {
-      const token = getStoredToken();
-      if (!token || currentUser.role === 'viewer') return;
-      const targetCase = cases.find((c) => c.id === caseId);
+  // Explicit atomic persistence helper for entity/relation/log mutations (server-enforced RBAC + SQLite + non-blocking Firestore mirror)
+  const persistCaseMutation = useCallback(
+    async (
+      caseId: string,
+      nextEntities: EvidenceEntity[],
+      nextRelations: EvidenceRelation[],
+      nextLogs?: string,
+      opts?: { strictRelations?: boolean }
+    ): Promise<{ ok: boolean; error?: string; entities?: EvidenceEntity[]; relations?: EvidenceRelation[] }> => {
+      const snapshot = latestStateRef.current;
+      const targetCase = snapshot.cases.find((c) => c.id === caseId) || {
+        id: caseId,
+        title: 'Forensic Case',
+        description: '',
+        incidentType: 'Digital Forensic Investigation',
+        sampleLogs: snapshot.logsText,
+      };
+      const resolvedLogs = nextLogs !== undefined ? nextLogs : targetCase.sampleLogs ?? snapshot.logsText;
 
-      try {
-        const res = await fetch('/api/db/sync', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            case_id: caseId,
-            case_name: targetCase?.title || 'Forensic Case',
-            description: targetCase?.description || '',
-            incident_type: targetCase?.incidentType || 'Digital Forensic Investigation',
-            sample_logs: targetCase?.sampleLogs ?? logsText,
-            entities: currentEntities,
-            relations: currentRelations,
-          }),
-        });
-        if (res.status === 401) {
-          handleSessionExpired();
-        } else if (res.status === 403) {
-          const data = await res.json().catch(() => ({}));
-          void verifyCurrentSession();
-          setRbacNotice(
-            data?.message || 'Forbidden (HTTP 403): Viewer role cannot sync or modify case records in SQLite.'
-          );
+      // Firebase-authenticated Investigator/Admin without a SQLite Bearer token: keep local state + best-effort Firestore sync
+      if (getAuthProvider() === 'firebase' && !getStoredToken()) {
+        if (currentUser.role === 'viewer') {
+          const msg = 'Forbidden (HTTP 403): Viewer role has read-only permissions and cannot modify evidence.';
+          setRbacNotice(msg);
+          return { ok: false, error: msg };
         }
-      } catch (err) {
-        console.warn('Background SQLite sync note:', err);
+        void syncCaseHeaderToFirestoreSafe({
+          id: caseId,
+          title: targetCase.title,
+          description: targetCase.description,
+          incidentType: targetCase.incidentType,
+        });
+        return { ok: true, entities: nextEntities, relations: nextRelations };
       }
+
+      const res = await syncCaseToServer({
+        case_id: caseId,
+        case_name: targetCase.title,
+        description: targetCase.description,
+        incident_type: targetCase.incidentType,
+        sample_logs: resolvedLogs,
+        entities: nextEntities,
+        relations: nextRelations,
+        strict_relations: Boolean(opts?.strictRelations),
+      });
+
+      if (!res.success) {
+        const errMsg = res.message || 'Unable to save evidence changes to SQLite.';
+        if (res.forbidden || res.expired) {
+          setRbacNotice(errMsg);
+        }
+        return { ok: false, error: errMsg };
+      }
+
+      setDbDataVersion((v) => v + 1);
+      // Best-effort non-blocking cloud mirror (never affects SQLite)
+      void syncCaseHeaderToFirestoreSafe({
+        id: caseId,
+        title: targetCase.title,
+        description: targetCase.description,
+        incidentType: targetCase.incidentType,
+      });
+
+      return {
+        ok: true,
+        entities: (res.entities as EvidenceEntity[]) || nextEntities,
+        relations: (res.relations as EvidenceRelation[]) || nextRelations,
+      };
     },
-    [cases, currentUser, logsText]
+    [currentUser.role]
   );
 
-  // Run full DSCT calculation (invoking Python backend through server.ts)
+  // Run full DSCT calculation (invoking Python backend through server.ts with monotonic sequence guard)
   const computeDSCT = useCallback(
     async (
       currentEntities: EvidenceEntity[],
@@ -293,6 +400,7 @@ export default function App() {
         pda?: string;
       }
     ) => {
+      const requestSeq = ++dsctRequestSeqRef.current;
       try {
         const response = await requestDSCTAnalysis(currentEntities, currentRelations, {
           dfaSequence: opts?.dfaSeq || dfaSequence,
@@ -300,9 +408,11 @@ export default function App() {
           cfgLine: opts?.cfg || cfgLine,
           pdaInput: opts?.pda || pdaInput,
         });
+        if (requestSeq !== dsctRequestSeqRef.current) return;
         setDsctData(response);
         setEngineStatus(response.engine || 'Python DSCT v3.0 Active');
       } catch (err: any) {
+        if (requestSeq !== dsctRequestSeqRef.current) return;
         console.error('Error executing DSCT mathematical analysis:', err);
         setEngineStatus('DSCT Hybrid Active');
       }
@@ -310,23 +420,31 @@ export default function App() {
     [dfaSequence, logsText, cfgLine, pdaInput]
   );
 
-  // Initial and reactive calculation
+  // Initial and reactive DSCT mathematical calculation (never triggers unintended DB overwrites)
   useEffect(() => {
-    computeDSCT(entities, relations);
-    syncToSqlite(activeCaseId, entities, relations);
-  }, [entities, relations, activeCaseId, computeDSCT, syncToSqlite]);
+    void computeDSCT(entities, relations);
+  }, [entities, relations, activeCaseId, computeDSCT]);
 
   // Handle Case Switching
   const handleSelectCase = (caseId: string) => {
-    const selected = cases.find((c) => c.id === caseId);
+    const selected = latestStateRef.current.cases.find((c) => c.id === caseId);
     if (!selected) return;
 
+    hasUserMutatedRef.current = true;
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      activeCaseId: caseId,
+      entities: selected.entities,
+      relations: selected.relations,
+      logsText: selected.sampleLogs || '',
+    };
     setActiveCaseId(caseId);
     setEntities(selected.entities);
     setRelations(selected.relations);
     setLogsText(selected.sampleLogs || '');
     setSelectedEntityId(null);
     setActiveGraphPath(null);
+    setGraphFocusPath(null);
     setDsctHighlight(null);
     setIsCaseDashboardOpen(false);
 
@@ -337,6 +455,17 @@ export default function App() {
       caseId,
       `Switched investigation context to: ${selected.title}`
     );
+  };
+
+  // Navigate directly to the Evidence Graph focused on a specific source (and optional target) path
+  const handleViewPathOnGraph = (sourceId: string, targetId?: string) => {
+    setGraphFocusPath({
+      source: sourceId,
+      target: targetId,
+      nonce: Date.now(),
+    });
+    setSelectedEntityId(sourceId);
+    setActiveTab('graph');
   };
 
   // Open Case Dashboard / New Case triggers
@@ -401,18 +530,35 @@ export default function App() {
       };
     }
 
-    setCases((prev) => [createdCase, ...prev]);
+    hasUserMutatedRef.current = true;
+    const nextCases = [createdCase, ...latestStateRef.current.cases];
+    latestStateRef.current = {
+      activeCaseId: createdCase.id,
+      entities: createdCase.entities,
+      relations: createdCase.relations,
+      logsText: createdCase.sampleLogs,
+      cases: nextCases,
+    };
+    setCases(nextCases);
     setActiveCaseId(createdCase.id);
     setEntities(createdCase.entities);
     setRelations(createdCase.relations);
     setLogsText(createdCase.sampleLogs);
     setSelectedEntityId(null);
     setActiveGraphPath(null);
+    setGraphFocusPath(null);
     setDsctHighlight(null);
     setActiveTab('graph');
     setIsCaseDashboardOpen(false);
     setIsReportOpen(false);
     setCaseDashboardCreateMode(false);
+    setDbDataVersion((v) => v + 1);
+    void syncCaseHeaderToFirestoreSafe({
+      id: createdCase.id,
+      title: createdCase.title,
+      description: createdCase.description,
+      incidentType: createdCase.incidentType,
+    });
     setVerificationToast({
       type: 'success',
       message: `Created forensic case "${createdCase.title}" (${createdCase.entities.length} entities, ${createdCase.relations.length} links) and built the Evidence Graph.`,
@@ -452,14 +598,25 @@ export default function App() {
       relations: res.caseData.relations || [],
     };
 
-    setCases((prev) => [cloned, ...prev]);
+    hasUserMutatedRef.current = true;
+    const nextCases = [cloned, ...latestStateRef.current.cases];
+    latestStateRef.current = {
+      activeCaseId: cloned.id,
+      entities: cloned.entities,
+      relations: cloned.relations,
+      logsText: cloned.sampleLogs,
+      cases: nextCases,
+    };
+    setCases(nextCases);
     setActiveCaseId(cloned.id);
     setEntities(cloned.entities);
     setRelations(cloned.relations);
     setLogsText(cloned.sampleLogs);
     setSelectedEntityId(null);
     setActiveGraphPath(null);
+    setGraphFocusPath(null);
     setDsctHighlight(null);
+    setDbDataVersion((v) => v + 1);
     setVerificationToast({
       type: 'success',
       message: `Cloned case into "${cloned.title}" (${cloned.entities.length} entities, ${cloned.relations.length} links).`,
@@ -484,20 +641,35 @@ export default function App() {
       return { ok: false, error: errMsg };
     }
 
-    const remaining = cases.filter((c) => c.id !== targetCase.id);
+    hasUserMutatedRef.current = true;
+    const remaining = latestStateRef.current.cases.filter((c) => c.id !== targetCase.id);
     setCases(remaining);
 
-    if (activeCaseId === targetCase.id && remaining.length > 0) {
+    if (latestStateRef.current.activeCaseId === targetCase.id && remaining.length > 0) {
       const fallback = remaining[0];
+      latestStateRef.current = {
+        activeCaseId: fallback.id,
+        entities: fallback.entities,
+        relations: fallback.relations,
+        logsText: fallback.sampleLogs || '',
+        cases: remaining,
+      };
       setActiveCaseId(fallback.id);
       setEntities(fallback.entities);
       setRelations(fallback.relations);
       setLogsText(fallback.sampleLogs || '');
       setSelectedEntityId(null);
       setActiveGraphPath(null);
+      setGraphFocusPath(null);
       setDsctHighlight(null);
+    } else {
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        cases: remaining,
+      };
     }
 
+    setDbDataVersion((v) => v + 1);
     setVerificationToast({
       type: 'success',
       message: `Deleted forensic case "${targetCase.title}".`,
@@ -527,21 +699,46 @@ export default function App() {
     }));
     const restoredById = new Map(restoredList.map((c) => [c.id, c]));
 
-    setCases((prev) => {
-      const preservedCustom = prev.filter((c) => !restoredById.has(c.id));
-      return [...preservedCustom, ...restoredList];
-    });
-
-    const refreshedActive = restoredById.get(activeCaseId);
-    if (refreshedActive) {
-      setEntities(refreshedActive.entities);
-      setRelations(refreshedActive.relations);
-      setLogsText(refreshedActive.sampleLogs || '');
-      setSelectedEntityId(null);
-      setActiveGraphPath(null);
-      setDsctHighlight(null);
+    // Re-hydrate authoritatively from SQLite so custom cases + restored demo cases match forensics.db 1:1
+    const fullRes = await fetchCasesFromServer();
+    if (fullRes.success && fullRes.cases && fullRes.cases.length > 0) {
+      const hydrated: CaseStudy[] = fullRes.cases.map((c) => ({
+        id: c.id,
+        title: c.title,
+        incidentType: c.incidentType,
+        description: c.description,
+        sampleLogs: c.sampleLogs || '',
+        entities: Array.isArray(c.entities) ? c.entities : [],
+        relations: Array.isArray(c.relations) ? c.relations : [],
+      }));
+      setCases(hydrated);
+      const activeAfter = hydrated.find((c) => c.id === activeCaseId) || hydrated[0];
+      if (activeAfter) {
+        setActiveCaseId(activeAfter.id);
+        setEntities(activeAfter.entities);
+        setRelations(activeAfter.relations);
+        setLogsText(activeAfter.sampleLogs || '');
+        setSelectedEntityId(null);
+        setActiveGraphPath(null);
+        setDsctHighlight(null);
+      }
+    } else {
+      setCases((prev) => {
+        const preservedCustom = prev.filter((c) => !restoredById.has(c.id));
+        return [...preservedCustom, ...restoredList];
+      });
+      const refreshedActive = restoredById.get(activeCaseId);
+      if (refreshedActive) {
+        setEntities(refreshedActive.entities);
+        setRelations(refreshedActive.relations);
+        setLogsText(refreshedActive.sampleLogs || '');
+        setSelectedEntityId(null);
+        setActiveGraphPath(null);
+        setDsctHighlight(null);
+      }
     }
 
+    setDbDataVersion((v) => v + 1);
     setVerificationToast({
       type: 'success',
       message: res.message,
@@ -624,122 +821,492 @@ export default function App() {
     setActiveTab('graph');
   };
 
-  // Add Entity
-  const handleAddEntity = (entity: EvidenceEntity) => {
-    if (currentUser.role === 'viewer') {
-      setRbacNotice('Forbidden (HTTP 403): Viewer role has read-only permissions and cannot modify evidence.');
-      return;
-    }
-    setEntities((prev) => {
-      const next = [...prev, entity];
-      setCases((prevCases) =>
-        prevCases.map((c) => (c.id === activeCaseId ? { ...c, entities: next } : c))
-      );
-      return next;
-    });
-    postAuditLog(activeCaseId, 'ADD_ENTITY', entity.type, entity.id, `Created entity ${entity.name}`);
-  };
+  // Add Entity — with optional atomic initial directed path (persisted together in one SQLite transaction)
+  const handleAddEntity = async (
+    entity: EvidenceEntity,
+    initialLink?: InitialEntityLinkInput
+  ): Promise<DbMutationResult> => {
+    hasUserMutatedRef.current = true;
+    const {
+      activeCaseId: curCaseId,
+      entities: curEntities,
+      relations: curRelations,
+      cases: curCases,
+    } = latestStateRef.current;
 
-  // Delete Entity
-  const handleDeleteEntity = (id: string) => {
-    if (currentUser.role === 'viewer') {
-      setRbacNotice('Forbidden (HTTP 403): Viewer role has read-only permissions and cannot delete evidence.');
-      return;
+    const normalizedId = normalizeEntityIdClient(entity.id || entity.name);
+    if (!normalizedId) {
+      const msg = 'Entity ID cannot be empty.';
+      setRbacNotice(msg);
+      return { ok: false, error: msg };
     }
-    const nextEntities = entities.filter((e) => e.id !== id);
-    const nextRelations = relations.filter((r) => r.source !== id && r.target !== id);
-    setEntities(nextEntities);
-    setRelations(nextRelations);
-    setCases((prevCases) =>
-      prevCases.map((c) =>
-        c.id === activeCaseId ? { ...c, entities: nextEntities, relations: nextRelations } : c
-      )
+
+    if (curEntities.some((e) => e.id.toLowerCase() === normalizedId.toLowerCase())) {
+      const msg = `Entity ID "${normalizedId}" already exists in this case.`;
+      setRbacNotice(msg);
+      return { ok: false, error: msg };
+    }
+
+    const normalizedEntity: EvidenceEntity = {
+      ...entity,
+      id: normalizedId,
+      name: (entity.name || normalizedId).trim(),
+      description: (entity.description || '').trim(),
+    };
+
+    let linkedRelation: EvidenceRelation | undefined;
+    if (initialLink && initialLink.peerEntityId) {
+      const peer = curEntities.find(
+        (e) => e.id.toLowerCase() === initialLink.peerEntityId.trim().toLowerCase()
+      );
+      if (!peer) {
+        const msg = `Connected entity "${initialLink.peerEntityId}" was not found in the active case.`;
+        setRbacNotice(msg);
+        return { ok: false, error: msg };
+      }
+      const cleanLabel = (initialLink.label || '').trim();
+      if (!cleanLabel) {
+        const msg = 'Relationship predicate is required when connecting an initial path.';
+        setRbacNotice(msg);
+        return { ok: false, error: msg };
+      }
+      const sourceId = initialLink.direction === 'incoming' ? peer.id : normalizedEntity.id;
+      const targetId = initialLink.direction === 'incoming' ? normalizedEntity.id : peer.id;
+      if (sourceId === targetId) {
+        const msg = 'Source and target entities must be distinct.';
+        setRbacNotice(msg);
+        return { ok: false, error: msg };
+      }
+      linkedRelation = {
+        id: `rel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        source: sourceId,
+        target: targetId,
+        label: cleanLabel,
+        timestamp: new Date().toISOString(),
+        confidence: 0.95,
+      };
+    }
+
+    const nextEntities = [...curEntities, normalizedEntity];
+    const nextRelations = linkedRelation ? [...curRelations, linkedRelation] : curRelations;
+
+    const saved = await persistCaseMutation(curCaseId, nextEntities, nextRelations, undefined, {
+      strictRelations: Boolean(linkedRelation),
+    });
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || nextEntities;
+    const syncedRelations = saved.relations || nextRelations;
+    const updatedCases = curCases.map((c) =>
+      c.id === curCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
     );
-    if (selectedEntityId === id) setSelectedEntityId(null);
-    postAuditLog(activeCaseId, 'DELETE_ENTITY', 'entity', id, `Removed evidence entity ${id}`);
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      entities: syncedEntities,
+      relations: syncedRelations,
+      cases: updatedCases,
+    };
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases(updatedCases);
+
+    const savedEntity =
+      syncedEntities.find((e) => e.id.toLowerCase() === normalizedEntity.id.toLowerCase()) ||
+      normalizedEntity;
+    const savedRelation = linkedRelation
+      ? syncedRelations.find(
+          (r) =>
+            r.id === linkedRelation!.id ||
+            (r.source === linkedRelation!.source &&
+              r.target === linkedRelation!.target &&
+              r.label.toLowerCase() === linkedRelation!.label.toLowerCase())
+        ) || linkedRelation
+      : undefined;
+
+    postAuditLog(
+      curCaseId,
+      'ADD_ENTITY',
+      savedEntity.type,
+      savedEntity.id,
+      savedRelation
+        ? `Created entity ${savedEntity.name} (${savedEntity.id}) and linked ${savedRelation.source} --[${savedRelation.label}]--> ${savedRelation.target}`
+        : `Created entity ${savedEntity.name} (${savedEntity.id})`
+    );
+    if (savedRelation) {
+      postAuditLog(
+        curCaseId,
+        'ADD_RELATION',
+        'relation',
+        savedRelation.id,
+        `Linked ${savedRelation.source} --[${savedRelation.label}]--> ${savedRelation.target}`
+      );
+    }
+
+    setVerificationToast({
+      type: 'success',
+      message: savedRelation
+        ? `Saved ${savedEntity.type} "${savedEntity.name}" and connected ${savedRelation.source} → ${savedRelation.target} (${savedRelation.label}).`
+        : `Saved ${savedEntity.type} "${savedEntity.name}" (${savedEntity.id}) to SQLite.`,
+    });
+
+    return { ok: true, entityId: savedEntity.id, relation: savedRelation };
   };
 
-  // Add Relation
-  const handleAddRelation = (relation: EvidenceRelation) => {
-    if (currentUser.role === 'viewer') {
-      setRbacNotice('Forbidden (HTTP 403): Viewer role has read-only permissions and cannot add relations.');
-      return;
+  // Update Entity (persisted atomically to SQLite with server-side RBAC enforcement)
+  const handleUpdateEntity = async (
+    originalId: string,
+    updated: EvidenceEntity
+  ): Promise<DbMutationResult> => {
+    hasUserMutatedRef.current = true;
+    const {
+      activeCaseId: curCaseId,
+      entities: curEntities,
+      relations: curRelations,
+      cases: curCases,
+    } = latestStateRef.current;
+
+    const nextEntities = curEntities.map((e) => (e.id === originalId ? updated : e));
+    const saved = await persistCaseMutation(curCaseId, nextEntities, curRelations);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
     }
-    setRelations((prev) => {
-      const next = [...prev, relation];
-      setCases((prevCases) =>
-        prevCases.map((c) => (c.id === activeCaseId ? { ...c, relations: next } : c))
-      );
-      return next;
-    });
+
+    const syncedEntities = saved.entities || nextEntities;
+    const syncedRelations = saved.relations || curRelations;
+    const updatedCases = curCases.map((c) =>
+      c.id === curCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+    );
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      entities: syncedEntities,
+      relations: syncedRelations,
+      cases: updatedCases,
+    };
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases(updatedCases);
     postAuditLog(
-      activeCaseId,
+      curCaseId,
+      'UPDATE_ENTITY',
+      updated.type,
+      updated.id,
+      `Updated entity ${updated.id} (${updated.name})`
+    );
+    return { ok: true, entityId: updated.id };
+  };
+
+  // Delete Entity (cascades attached relations and persists atomically to SQLite)
+  const handleDeleteEntity = async (id: string): Promise<DbMutationResult> => {
+    hasUserMutatedRef.current = true;
+    const {
+      activeCaseId: curCaseId,
+      entities: curEntities,
+      relations: curRelations,
+      cases: curCases,
+    } = latestStateRef.current;
+
+    const nextEntities = curEntities.filter((e) => e.id !== id);
+    const nextRelations = curRelations.filter((r) => r.source !== id && r.target !== id);
+    const saved = await persistCaseMutation(curCaseId, nextEntities, nextRelations);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || nextEntities;
+    const syncedRelations = saved.relations || nextRelations;
+    const updatedCases = curCases.map((c) =>
+      c.id === curCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+    );
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      entities: syncedEntities,
+      relations: syncedRelations,
+      cases: updatedCases,
+    };
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases(updatedCases);
+    if (selectedEntityId === id) setSelectedEntityId(null);
+    postAuditLog(curCaseId, 'DELETE_ENTITY', 'entity', id, `Removed evidence entity ${id}`);
+    return { ok: true };
+  };
+
+  // Add Relation (persisted atomically to SQLite with strict endpoint validation & preserved snake_case predicate)
+  const handleAddRelation = async (relation: EvidenceRelation): Promise<DbMutationResult> => {
+    hasUserMutatedRef.current = true;
+    const {
+      activeCaseId: curCaseId,
+      entities: curEntities,
+      relations: curRelations,
+      cases: curCases,
+    } = latestStateRef.current;
+
+    const sourceEntity = curEntities.find(
+      (e) => e.id.toLowerCase() === String(relation.source || '').trim().toLowerCase()
+    );
+    const targetEntity = curEntities.find(
+      (e) => e.id.toLowerCase() === String(relation.target || '').trim().toLowerCase()
+    );
+    if (!sourceEntity || !targetEntity) {
+      const msg = `Cannot connect path: ${
+        !sourceEntity ? `source "${relation.source}"` : `target "${relation.target}"`
+      } does not exist in the active case.`;
+      setRbacNotice(msg);
+      return { ok: false, error: msg };
+    }
+    if (sourceEntity.id === targetEntity.id) {
+      const msg = 'Source and target entities must be distinct.';
+      setRbacNotice(msg);
+      return { ok: false, error: msg };
+    }
+    const cleanLabel = String(relation.label || '').trim();
+    if (!cleanLabel) {
+      const msg = 'Relationship predicate is required.';
+      setRbacNotice(msg);
+      return { ok: false, error: msg };
+    }
+
+    const normalizedRelation: EvidenceRelation = {
+      ...relation,
+      id: relation.id || `rel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      source: sourceEntity.id,
+      target: targetEntity.id,
+      label: cleanLabel,
+      timestamp: relation.timestamp || new Date().toISOString(),
+      confidence: typeof relation.confidence === 'number' ? relation.confidence : 0.95,
+    };
+
+    const nextRelations = [...curRelations, normalizedRelation];
+    const saved = await persistCaseMutation(curCaseId, curEntities, nextRelations, undefined, {
+      strictRelations: true,
+    });
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || curEntities;
+    const syncedRelations = saved.relations || nextRelations;
+    const updatedCases = curCases.map((c) =>
+      c.id === curCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+    );
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      entities: syncedEntities,
+      relations: syncedRelations,
+      cases: updatedCases,
+    };
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases(updatedCases);
+
+    const savedRel =
+      syncedRelations.find((r) => r.id === normalizedRelation.id) || normalizedRelation;
+    postAuditLog(
+      curCaseId,
       'ADD_RELATION',
       'relation',
-      relation.id,
-      `Linked ${relation.source} --[${relation.label}]--> ${relation.target}`
+      savedRel.id,
+      `Linked ${savedRel.source} --[${savedRel.label}]--> ${savedRel.target}`
     );
-  };
-
-  // Delete Relation
-  const handleDeleteRelation = (id: string) => {
-    if (currentUser.role === 'viewer') {
-      setRbacNotice('Forbidden (HTTP 403): Viewer role has read-only permissions and cannot delete relations.');
-      return;
-    }
-    setRelations((prev) => {
-      const next = prev.filter((r) => r.id !== id);
-      setCases((prevCases) =>
-        prevCases.map((c) => (c.id === activeCaseId ? { ...c, relations: next } : c))
-      );
-      return next;
+    setVerificationToast({
+      type: 'success',
+      message: `Connected directed path ${savedRel.source} → ${savedRel.target} (${savedRel.label}).`,
     });
-    postAuditLog(activeCaseId, 'DELETE_RELATION', 'relation', id, `Deleted edge ${id}`);
+    return { ok: true, relation: savedRel };
   };
 
-  // Import Case from JSON
-  const handleImportCaseJson = (importedCase: {
+  // Update Relation (persisted atomically to SQLite with strict endpoint validation)
+  const handleUpdateRelation = async (updated: EvidenceRelation): Promise<DbMutationResult> => {
+    hasUserMutatedRef.current = true;
+    const {
+      activeCaseId: curCaseId,
+      entities: curEntities,
+      relations: curRelations,
+      cases: curCases,
+    } = latestStateRef.current;
+
+    const nextRelations = curRelations.map((r) => (r.id === updated.id ? updated : r));
+    const saved = await persistCaseMutation(curCaseId, curEntities, nextRelations, undefined, {
+      strictRelations: true,
+    });
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || curEntities;
+    const syncedRelations = saved.relations || nextRelations;
+    const updatedCases = curCases.map((c) =>
+      c.id === curCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+    );
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      entities: syncedEntities,
+      relations: syncedRelations,
+      cases: updatedCases,
+    };
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases(updatedCases);
+    postAuditLog(
+      curCaseId,
+      'UPDATE_RELATION',
+      'relation',
+      updated.id,
+      `Updated link ${updated.source} --[${updated.label}]--> ${updated.target}`
+    );
+    return { ok: true, relation: updated };
+  };
+
+  // Delete Relation (persisted atomically to SQLite)
+  const handleDeleteRelation = async (id: string): Promise<DbMutationResult> => {
+    hasUserMutatedRef.current = true;
+    const {
+      activeCaseId: curCaseId,
+      entities: curEntities,
+      relations: curRelations,
+      cases: curCases,
+    } = latestStateRef.current;
+
+    const nextRelations = curRelations.filter((r) => r.id !== id);
+    const saved = await persistCaseMutation(curCaseId, curEntities, nextRelations);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || curEntities;
+    const syncedRelations = saved.relations || nextRelations;
+    const updatedCases = curCases.map((c) =>
+      c.id === curCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+    );
+    latestStateRef.current = {
+      ...latestStateRef.current,
+      entities: syncedEntities,
+      relations: syncedRelations,
+      cases: updatedCases,
+    };
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases(updatedCases);
+    postAuditLog(curCaseId, 'DELETE_RELATION', 'relation', id, `Deleted edge ${id}`);
+    return { ok: true };
+  };
+
+  // Import Case from JSON (persisted cleanly into SQLite as a new case or active-case update)
+  const handleImportCaseJson = async (importedCase: {
     entities: EvidenceEntity[];
     relations: EvidenceRelation[];
     title?: string;
-  }) => {
-    if (currentUser.role === 'viewer') {
-      setRbacNotice('Forbidden (HTTP 403): Viewer role has read-only permissions and cannot import case files.');
-      return;
+  }): Promise<{ ok: boolean; error?: string; message?: string }> => {
+    if (!Array.isArray(importedCase.entities) || !Array.isArray(importedCase.relations)) {
+      return { ok: false, error: 'Imported JSON must contain entities and relations arrays.' };
     }
-    if (importedCase.entities && importedCase.relations) {
-      setEntities(importedCase.entities);
-      setRelations(importedCase.relations);
-      if (importedCase.title) {
-        const newId = `case_imported_${Date.now()}`;
-        const newEntry: CaseStudy = {
-          id: newId,
-          title: importedCase.title,
-          description: 'Imported investigative evidence file',
-          incidentType: 'Imported Forensic File',
-          sampleLogs: '',
-          entities: importedCase.entities,
-          relations: importedCase.relations,
-        };
-        setCases((prev) => [newEntry, ...prev]);
-        setActiveCaseId(newId);
-      } else {
-        setCases((prevCases) =>
-          prevCases.map((c) =>
-            c.id === activeCaseId
-              ? { ...c, entities: importedCase.entities, relations: importedCase.relations }
-              : c
-          )
-        );
+
+    if (importedCase.title && importedCase.title.trim().length >= 3) {
+      const created = await handleCreateCase({
+        title: importedCase.title.trim().slice(0, 120),
+        incidentType: 'Imported Forensic File',
+        description: 'Imported investigative evidence case from structured JSON.',
+        sampleLogs: '',
+        entities: importedCase.entities,
+        relations: importedCase.relations,
+      });
+      if (!created.ok) {
+        return { ok: false, error: created.error };
       }
-      postAuditLog(
-        activeCaseId,
-        'IMPORT_JSON',
-        'case_file',
-        activeCaseId,
-        `Imported ${importedCase.entities.length} entities and ${importedCase.relations.length} relations from external JSON file`
-      );
+      return {
+        ok: true,
+        message: `Created SQLite case "${importedCase.title.trim()}" with ${importedCase.entities.length} entities and ${importedCase.relations.length} relations.`,
+      };
     }
+
+    const saved = await persistCaseMutation(activeCaseId, importedCase.entities, importedCase.relations);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || importedCase.entities;
+    const syncedRelations = saved.relations || importedCase.relations;
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases((prevCases) =>
+      prevCases.map((c) =>
+        c.id === activeCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+      )
+    );
+    postAuditLog(
+      activeCaseId,
+      'IMPORT_JSON',
+      'case_file',
+      activeCaseId,
+      `Imported ${syncedEntities.length} entities and ${syncedRelations.length} relations into active case`
+    );
+    return {
+      ok: true,
+      message: `Synced ${syncedEntities.length} entities and ${syncedRelations.length} relations into SQLite.`,
+    };
+  };
+
+  // Batch CSV Relations Import (auto-registers missing entity nodes & persists atomically in one SQLite transaction)
+  const handleImportCsvRelations = async (
+    rows: Array<{ source: string; target: string; label: string }>
+  ): Promise<{ ok: boolean; error?: string; message?: string }> => {
+    const existingIds = new Set(entities.map((e) => e.id));
+    const newEntities: EvidenceEntity[] = [];
+    const newRelations: EvidenceRelation[] = [];
+
+    for (let idx = 0; idx < rows.length; idx++) {
+      const row = rows[idx];
+      const src = row.source.trim().replace(/\s+/g, '_');
+      const dst = row.target.trim().replace(/\s+/g, '_');
+      const label = row.label.trim();
+      if (!src || !dst || !label || src === dst) continue;
+
+      if (!existingIds.has(src)) {
+        existingIds.add(src);
+        newEntities.push({ id: src, name: src, type: 'file', description: 'Imported from CSV relation row' });
+      }
+      if (!existingIds.has(dst)) {
+        existingIds.add(dst);
+        newEntities.push({ id: dst, name: dst, type: 'file', description: 'Imported from CSV relation row' });
+      }
+      newRelations.push({
+        id: `rel_csv_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        source: src,
+        target: dst,
+        label,
+        confidence: 0.9,
+      });
+    }
+
+    const nextEntities = [...entities, ...newEntities];
+    const nextRelations = [...relations, ...newRelations];
+    const saved = await persistCaseMutation(activeCaseId, nextEntities, nextRelations);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    const syncedEntities = saved.entities || nextEntities;
+    const syncedRelations = saved.relations || nextRelations;
+    setEntities(syncedEntities);
+    setRelations(syncedRelations);
+    setCases((prevCases) =>
+      prevCases.map((c) =>
+        c.id === activeCaseId ? { ...c, entities: syncedEntities, relations: syncedRelations } : c
+      )
+    );
+    postAuditLog(
+      activeCaseId,
+      'IMPORT_CSV',
+      'relation_batch',
+      activeCaseId,
+      `Imported ${newRelations.length} CSV relations (+${newEntities.length} auto-registered entities) into SQLite`
+    );
+    return {
+      ok: true,
+      message: `Persisted ${newRelations.length} relations${newEntities.length > 0 ? ` and ${newEntities.length} new entities` : ''} from CSV into SQLite.`,
+    };
   };
 
   // Update Logs
@@ -748,7 +1315,10 @@ export default function App() {
     setCases((prevCases) =>
       prevCases.map((c) => (c.id === activeCaseId ? { ...c, sampleLogs: newLogs } : c))
     );
-    computeDSCT(entities, relations, { logs: newLogs });
+    void computeDSCT(entities, relations, { logs: newLogs });
+    if (getStoredToken() && currentUser.role !== 'viewer') {
+      void persistCaseMutation(activeCaseId, entities, relations, newLogs);
+    }
   };
 
   // Run DFA
@@ -778,7 +1348,13 @@ export default function App() {
   };
 
   const activeCase = cases.find((c) => c.id === activeCaseId) || cases[0];
-  const indirectPaths = dsctData?.relations_and_closure?.indirect_connections || [];
+  // Synchronous Roy-Warshall Indirect R+ paths ensure newly added Person/Device entities and edges
+  // appear immediately in GraphView, path pickers, and Header counters with zero async lag.
+  const immediateIndirectPaths = useMemo(
+    () => computeImmediateIndirectPaths(entities, relations),
+    [entities, relations]
+  );
+  const indirectPaths = immediateIndirectPaths;
 
   return (
     <div className="flex flex-col h-screen w-screen bg-[#080C14] text-slate-100 overflow-hidden font-sans">
@@ -852,6 +1428,9 @@ export default function App() {
             onActivePathChange={setActiveGraphPath}
             dsctHighlight={dsctHighlight}
             onClearDsctHighlight={() => setDsctHighlight(null)}
+            onAddEntity={handleAddEntity}
+            onAddRelation={handleAddRelation}
+            initialFocusPath={graphFocusPath}
             onExplainPath={(selectedPath) => {
               setAiExplainSeed({
                 id: Date.now(),
@@ -871,18 +1450,23 @@ export default function App() {
             activeCaseId={activeCaseId}
             onSelectCase={handleSelectCase}
             onAddEntity={handleAddEntity}
+            onUpdateEntity={handleUpdateEntity}
             onDeleteEntity={handleDeleteEntity}
             onAddRelation={handleAddRelation}
+            onUpdateRelation={handleUpdateRelation}
             onDeleteRelation={handleDeleteRelation}
             onImportCaseJson={handleImportCaseJson}
+            onImportCsvRelations={handleImportCsvRelations}
             onOpenNewCase={openNewCaseModal}
             onExportCaseSnapshot={handleExportCaseSnapshot}
+            onViewPathOnGraph={handleViewPathOnGraph}
           />
         )}
 
         {activeTab === 'sql_db' && (
           <DatabaseSchemaView
             activeCaseId={activeCaseId}
+            dataVersion={dbDataVersion}
             onDbContextChange={setSqlContext}
           />
         )}
@@ -904,14 +1488,7 @@ export default function App() {
               setActiveTab('graph');
             }}
             onCommitEntity={(entity) => {
-              setEntities((prev) => {
-                if (prev.some((e) => e.id === entity.id)) return prev;
-                const next = [...prev, entity];
-                setCases((prevCases) =>
-                  prevCases.map((c) => (c.id === activeCaseId ? { ...c, entities: next } : c))
-                );
-                return next;
-              });
+              void handleAddEntity(entity);
             }}
             onSyncDsctInputs={(opts) => {
               if (opts.logs !== undefined) setLogsText(opts.logs);

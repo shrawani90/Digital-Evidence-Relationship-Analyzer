@@ -19,6 +19,12 @@ import {
 } from './server/geminiService.js';
 import { buildDeterministicCaseScan } from './server/deterministicCaseScanner.js';
 import {
+  buildDeterministicBuddyResponse,
+  buildDeterministicDsctExplanation,
+  buildDeterministicHybridSynthesis,
+  buildDeterministicInvestigationResponse,
+} from './server/deterministicAiFallback.js';
+import {
   sendTransactionalEmail,
   getActiveEmailProvider,
   normalizeAndValidateEmail,
@@ -500,26 +506,61 @@ function runPythonDSCT(inputPayload: any): Promise<any> {
   });
 }
 
-// Helper to execute Python DB script
-function runDbScript(args: string[], stdinPayload?: any): Promise<any> {
+// Helper to execute Python DB script with spawn-error handling and timeout guard
+function runDbScript(args: string[], stdinPayload?: any, timeoutMs = 20000): Promise<any> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const py = spawn('python3', [path.join(__dirname, 'server', 'db.py'), ...args]);
     let stdout = '';
     let stderr = '';
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        py.kill('SIGTERM');
+      } catch {
+        // Ignore kill race
+      }
+      reject(new Error(`SQLite database operation '${args[0] || 'unknown'}' timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+
+    const finish = (err: Error | null, value?: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    py.on('error', (err) => {
+      finish(new Error(`Failed to start SQLite helper process: ${err.message}`));
+    });
+
     py.stdout.on('data', (d) => { stdout += d.toString(); });
     py.stderr.on('data', (d) => { stderr += d.toString(); });
     py.on('close', (code) => {
-      if (code !== 0) return reject(new Error(stderr || `DB script exited with code ${code}`));
+      if (code !== 0) {
+        let errMessage = stderr.trim() || `DB script exited with code ${code}`;
+        try {
+          const parsedErr = JSON.parse(errMessage);
+          if (parsedErr?.message) errMessage = String(parsedErr.message);
+        } catch {
+          // Plain text stderr
+        }
+        return finish(new Error(errMessage));
+      }
       try {
-        resolve(JSON.parse(stdout));
+        finish(null, JSON.parse(stdout));
       } catch (err: any) {
-        reject(new Error(`Failed to parse DB output: ${err.message}`));
+        finish(new Error(`Failed to parse DB output: ${err.message}`));
       }
     });
-    if (stdinPayload) {
+
+    if (stdinPayload !== undefined) {
       py.stdin.write(JSON.stringify(stdinPayload));
-      py.stdin.end();
     }
+    py.stdin.end();
   });
 }
 
@@ -1295,30 +1336,50 @@ app.post('/api/dsct/analyze', async (req: Request, res: Response) => {
 });
 
 // SQLite Database Endpoints
-app.get('/api/db/cases', async (_req: Request, res: Response) => {
+app.get('/api/db/cases', async (req: Request, res: Response) => {
   try {
-    const data = await runDbScript(['get_cases']);
+    const includeFull = String(req.query.include || '').toLowerCase() === 'full';
+    const data = await runDbScript([includeFull ? 'get_cases_full' : 'get_cases']);
     res.json(data);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ status: 'error', error: err.message });
   }
 });
 
 app.get('/api/db/cases/:caseId', async (req: Request, res: Response) => {
+  const caseId = String(req.params.caseId || '').trim().slice(0, 100);
+  if (!caseId) {
+    return res.status(400).json({ status: 'error', code: 'VALIDATION_ERROR', message: 'Case ID is required.' });
+  }
   try {
-    const data = await runDbScript(['get_case', req.params.caseId]);
+    const data = await runDbScript(['get_case', caseId]);
+    if (!data || !data.case) {
+      return res.status(404).json({
+        status: 'error',
+        code: 'NOT_FOUND',
+        message: `Forensic case '${caseId}' was not found in SQLite.`,
+      });
+    }
     res.json(data);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ status: 'error', error: err.message });
   }
 });
 
 app.get('/api/db/compare/:caseId', async (req: Request, res: Response) => {
+  const caseId = String(req.params.caseId || '').trim().slice(0, 100);
+  if (!caseId) {
+    return res.status(400).json({ status: 'error', code: 'VALIDATION_ERROR', message: 'Case ID is required.' });
+  }
   try {
-    const data = await runDbScript(['compare', req.params.caseId]);
+    const data = await runDbScript(['compare', caseId]);
+    if (data?.status === 'error') {
+      const code = data?.code === 'NOT_FOUND' ? 404 : 400;
+      return res.status(code).json(data);
+    }
     res.json(data);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ status: 'error', error: err.message });
   }
 });
 
@@ -1327,7 +1388,7 @@ app.get('/api/db/benchmark', async (_req: Request, res: Response) => {
     const data = await runDbScript(['benchmark']);
     res.json(data);
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ status: 'error', error: err.message });
   }
 });
 
@@ -1361,8 +1422,9 @@ async function safeRecordAuditLog(entry: {
   target_type: string;
   target_id: string;
   details: string;
-}): Promise<{ action: string; actorName: string; actorRole: string; recordedAt: string }> {
+}): Promise<{ action: string; actorName: string; actorRole: string; recordedAt: string; persisted: boolean }> {
   const recordedAt = new Date().toISOString();
+  let persisted = false;
   try {
     await runDbScript(['log_action'], {
       case_id: entry.case_id || null,
@@ -1374,6 +1436,7 @@ async function safeRecordAuditLog(entry: {
       target_id: entry.target_id,
       details: entry.details.slice(0, 500),
     });
+    persisted = true;
   } catch (err) {
     console.warn('Audit log write warning:', err);
   }
@@ -1382,6 +1445,7 @@ async function safeRecordAuditLog(entry: {
     actorName: entry.actor.name,
     actorRole: entry.actor.role,
     recordedAt,
+    persisted,
   };
 }
 
@@ -1432,17 +1496,57 @@ async function enforceAuthorizedRole(
 
 // Sync Case with Authoritative Server-Side RBAC Check (Investigator or Admin only)
 app.post('/api/db/sync', async (req: Request, res: Response) => {
-  const caseId = String(req.body?.case_id || 'unknown').slice(0, 100);
+  const caseId = String(req.body?.case_id || '').trim().slice(0, 100);
   const actor = await enforceAuthorizedRole(req, res, ['admin', 'investigator'], {
-    caseId: req.body?.case_id || null,
+    caseId: caseId || null,
     targetType: 'case_sync',
-    targetId: caseId,
+    targetId: caseId || 'unknown',
     actionDescription: 'sync or modify case records in SQLite',
   });
   if (!actor) return;
 
+  if (!caseId) {
+    return res.status(400).json({
+      status: 'error',
+      code: 'VALIDATION_ERROR',
+      message: 'A valid case_id is required to synchronize case records.',
+    });
+  }
+
+  const rawEntities = req.body?.entities;
+  const rawRelations = req.body?.relations;
+  if (rawEntities !== undefined && (!Array.isArray(rawEntities) || rawEntities.length > 200)) {
+    return res.status(400).json({
+      status: 'error',
+      code: 'VALIDATION_ERROR',
+      message: 'Entities must be an array of at most 200 items.',
+    });
+  }
+  if (rawRelations !== undefined && (!Array.isArray(rawRelations) || rawRelations.length > 500)) {
+    return res.status(400).json({
+      status: 'error',
+      code: 'VALIDATION_ERROR',
+      message: 'Relations must be an array of at most 500 items.',
+    });
+  }
+
   try {
-    const data = await runDbScript(['sync'], req.body);
+    const data = await runDbScript(['sync'], {
+      ...(req.body || {}),
+      case_id: caseId,
+      actor_id: actor.id,
+      actor_name: actor.name,
+      actor_role: actor.role,
+    });
+    if (data?.status !== 'success') {
+      const statusCode = data?.code === 'VALIDATION_ERROR' ? 400 : 500;
+      return res.status(statusCode).json({
+        status: 'error',
+        code: data?.code || 'SYNC_FAILED',
+        message: data?.message || 'Failed to synchronize case in SQLite.',
+        ...(Array.isArray(data?.dropped_relations) ? { dropped_relations: data.dropped_relations } : {}),
+      });
+    }
     res.json(data);
   } catch (err: any) {
     res.status(500).json({ status: 'error', message: err.message });
@@ -2164,12 +2268,26 @@ app.post('/api/ai/investigate', async (req: Request, res: Response) => {
       : `AI_INVESTIGATION_${String(mode).toUpperCase()}`;
 
   try {
-    const result = await runFactGroundedInvestigation({
-      mode,
-      context: caseContext,
-      question: typeof question === 'string' ? question.slice(0, 800) : undefined,
-      selectedPath: selectedPath && typeof selectedPath === 'object' ? selectedPath : undefined,
-    });
+    let result;
+    let fallbackTag = '';
+    try {
+      result = await runFactGroundedInvestigation({
+        mode,
+        context: caseContext,
+        question: typeof question === 'string' ? question.slice(0, 800) : undefined,
+        selectedPath: selectedPath && typeof selectedPath === 'object' ? selectedPath : undefined,
+      });
+    } catch (aiCallErr: unknown) {
+      const classified = classifyGeminiError(aiCallErr);
+      if (classified.code !== 'RATE_LIMITED') throw aiCallErr;
+      result = buildDeterministicInvestigationResponse({
+        mode,
+        context: caseContext,
+        question: typeof question === 'string' ? question.slice(0, 800) : undefined,
+        selectedPath: selectedPath && typeof selectedPath === 'object' ? selectedPath : undefined,
+      });
+      fallbackTag = ' [deterministic-429-fallback]';
+    }
 
     const audit = await safeRecordAuditLog({
       case_id: caseContext.caseId || null,
@@ -2177,7 +2295,7 @@ app.post('/api/ai/investigate', async (req: Request, res: Response) => {
       action: auditAction,
       target_type: 'ai_investigation',
       target_id: caseContext.caseId || 'active_case',
-      details: `Model=${result.model}; Mode=${mode}; Observations=${result.observedEvidence.length}; Hypotheses=${result.investigativeHypotheses.length}; CitedIDs=${result.citedIds.slice(0, 8).join(',')}`,
+      details: `Model=${result.model}${fallbackTag}; Mode=${mode}; Observations=${result.observedEvidence.length}; Hypotheses=${result.investigativeHypotheses.length}; CitedIDs=${result.citedIds.slice(0, 8).join(',')}`,
     });
 
     return res.json({ status: 'success', result, audit });
@@ -2236,25 +2354,44 @@ app.post('/api/ai/hybrid-analyze', async (req: Request, res: Response) => {
   }
 
   // Step 2: Run Gemini synthesis grounded strictly in deterministic DSCT outputs + case context
-  try {
-    const ai = await runHybridDsctAnalysis({
-      context: caseContext,
-      submittedLogs: safeLogs,
-      submittedDfaSequence: safeDfa,
-      submittedCfgLine: safeCfg,
-      submittedPdaInput: safePda,
-      deterministicOutputs: {
-        regex_analysis: deterministic.regex_analysis,
-        dfa_analysis: deterministic.dfa_analysis,
-        cfg_analysis: deterministic.cfg_analysis,
-        pda_analysis: deterministic.pda_analysis,
-      },
-    });
+  const totalIocs = Object.values(deterministic.regex_analysis || {}).reduce(
+    (sum: number, item: any) => sum + (item?.count || 0),
+    0
+  );
 
-    const totalIocs = Object.values(deterministic.regex_analysis || {}).reduce(
-      (sum: number, item: any) => sum + (item?.count || 0),
-      0
-    );
+  try {
+    let ai;
+    let fallbackTag = '';
+    try {
+      ai = await runHybridDsctAnalysis({
+        context: caseContext,
+        submittedLogs: safeLogs,
+        submittedDfaSequence: safeDfa,
+        submittedCfgLine: safeCfg,
+        submittedPdaInput: safePda,
+        deterministicOutputs: {
+          regex_analysis: deterministic.regex_analysis,
+          dfa_analysis: deterministic.dfa_analysis,
+          cfg_analysis: deterministic.cfg_analysis,
+          pda_analysis: deterministic.pda_analysis,
+        },
+      });
+    } catch (aiCallErr: unknown) {
+      const classified = classifyGeminiError(aiCallErr);
+      if (classified.code !== 'RATE_LIMITED') throw aiCallErr;
+      ai = buildDeterministicHybridSynthesis({
+        context: caseContext,
+        submittedDfaSequence: safeDfa,
+        submittedPdaInput: safePda,
+        deterministicOutputs: {
+          regex_analysis: deterministic.regex_analysis,
+          dfa_analysis: deterministic.dfa_analysis,
+          cfg_analysis: deterministic.cfg_analysis,
+          pda_analysis: deterministic.pda_analysis,
+        },
+      });
+      fallbackTag = ' [deterministic-429-fallback]';
+    }
 
     const audit = await safeRecordAuditLog({
       case_id: caseContext.caseId || null,
@@ -2262,7 +2399,7 @@ app.post('/api/ai/hybrid-analyze', async (req: Request, res: Response) => {
       action: 'AI_HYBRID_DSCT_ANALYSIS',
       target_type: 'hybrid_dsct',
       target_id: caseContext.caseId || 'active_case',
-      details: `Model=${ai.model}; RegexIOCs=${totalIocs}; DFA=${deterministic.dfa_analysis?.is_accepted ? 'ACCEPT' : 'REJECT'}(${deterministic.dfa_analysis?.final_state}); PDA=${deterministic.pda_analysis?.is_accepted ? 'VALID' : 'REJECT'}`,
+      details: `Model=${ai.model}${fallbackTag}; RegexIOCs=${totalIocs}; DFA=${deterministic.dfa_analysis?.is_accepted ? 'ACCEPT' : 'REJECT'}(${deterministic.dfa_analysis?.final_state}); PDA=${deterministic.pda_analysis?.is_accepted ? 'VALID' : 'REJECT'}`,
     });
 
     return res.json({ status: 'success', deterministic, ai, aiError: null, audit });
@@ -2307,12 +2444,26 @@ app.post('/api/ai/explain-dsct', async (req: Request, res: Response) => {
   const caseContext = context as CaseEvidenceContext;
 
   try {
-    const result = await runDsctExplainer({
-      topic,
-      context: caseContext,
-      payload,
-      question: typeof question === 'string' ? question.slice(0, 500) : undefined,
-    });
+    let result;
+    let fallbackTag = '';
+    try {
+      result = await runDsctExplainer({
+        topic,
+        context: caseContext,
+        payload,
+        question: typeof question === 'string' ? question.slice(0, 500) : undefined,
+      });
+    } catch (aiCallErr: unknown) {
+      const classified = classifyGeminiError(aiCallErr);
+      if (classified.code !== 'RATE_LIMITED') throw aiCallErr;
+      result = buildDeterministicDsctExplanation({
+        topic,
+        context: caseContext,
+        payload,
+        question: typeof question === 'string' ? question.slice(0, 500) : undefined,
+      });
+      fallbackTag = ' [deterministic-429-fallback]';
+    }
 
     const audit = await safeRecordAuditLog({
       case_id: caseContext.caseId || null,
@@ -2320,7 +2471,7 @@ app.post('/api/ai/explain-dsct', async (req: Request, res: Response) => {
       action: `AI_DSCT_EXPLAIN_${String(topic).toUpperCase()}`,
       target_type: 'dsct_module',
       target_id: String(topic),
-      details: `Model=${result.model}; CitedIDs=${result.citedIds.slice(0, 8).join(',')}`,
+      details: `Model=${result.model}${fallbackTag}; CitedIDs=${result.citedIds.slice(0, 8).join(',')}`,
     });
 
     return res.json({ status: 'success', result, audit });
@@ -2437,13 +2588,27 @@ app.post('/api/ai/buddy', async (req: Request, res: Response) => {
     : [];
 
   try {
-    const result = await runCharacterBuddyCompanion({
-      context: caseContext,
-      workspaceContext: sanitizedWorkspace,
-      question: typeof question === 'string' ? question.slice(0, 700) : undefined,
-      intent: safeIntent,
-      history: sanitizedHistory,
-    });
+    let result;
+    let fallbackTag = '';
+    try {
+      result = await runCharacterBuddyCompanion({
+        context: caseContext,
+        workspaceContext: sanitizedWorkspace,
+        question: typeof question === 'string' ? question.slice(0, 700) : undefined,
+        intent: safeIntent,
+        history: sanitizedHistory,
+      });
+    } catch (aiCallErr: unknown) {
+      const classified = classifyGeminiError(aiCallErr);
+      if (classified.code !== 'RATE_LIMITED') throw aiCallErr;
+      result = buildDeterministicBuddyResponse({
+        context: caseContext,
+        workspaceContext: sanitizedWorkspace,
+        question: typeof question === 'string' ? question.slice(0, 700) : undefined,
+        intent: safeIntent,
+      });
+      fallbackTag = ' [deterministic-429-fallback]';
+    }
 
     const audit = await safeRecordAuditLog({
       case_id: caseContext.caseId || null,
@@ -2451,7 +2616,7 @@ app.post('/api/ai/buddy', async (req: Request, res: Response) => {
       action: `AI_BUDDY_${safeTab.toUpperCase()}`,
       target_type: 'character_buddy',
       target_id: safeTab,
-      details: `Model=${result.model}; Intent=${safeIntent}; Mood=${result.buddyMood}; CitedIDs=${result.citedIds.slice(0, 8).join(',')}`,
+      details: `Model=${result.model}${fallbackTag}; Intent=${safeIntent}; Mood=${result.buddyMood}; CitedIDs=${result.citedIds.slice(0, 8).join(',')}`,
     });
 
     return res.json({ status: 'success', result, audit });

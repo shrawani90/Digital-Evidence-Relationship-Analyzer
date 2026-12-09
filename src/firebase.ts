@@ -29,29 +29,48 @@ const hasValidConfig = Boolean(
 let appInstance: FirebaseApp | null = null;
 let dbInstance: Firestore | null = null;
 let authInstance: Auth | null = null;
+let initWarning: string | null = null;
+let firestoreReachable = false;
 
 if (hasValidConfig && loadedConfig) {
-  appInstance = initializeApp(loadedConfig);
-  dbInstance = loadedConfig.firestoreDatabaseId
-    ? getFirestore(appInstance, loadedConfig.firestoreDatabaseId)
-    : getFirestore(appInstance);
-  authInstance = getAuth(appInstance);
+  try {
+    appInstance = initializeApp(loadedConfig);
+    dbInstance = loadedConfig.firestoreDatabaseId
+      ? getFirestore(appInstance, loadedConfig.firestoreDatabaseId)
+      : getFirestore(appInstance);
+    authInstance = getAuth(appInstance);
 
-  // Startup connection validation per Firebase integration guidelines
-  const testConnection = async () => {
-    if (!dbInstance) return;
-    try {
-      await getDocFromServer(doc(dbInstance, 'test', 'connection'));
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('the client is offline')) {
-        console.error('Please check your Firebase configuration.');
+    // Non-blocking startup connection probe per Firebase integration guidelines
+    const testConnection = async () => {
+      if (!dbInstance) return;
+      try {
+        await getDocFromServer(doc(dbInstance, 'test', 'connection'));
+        firestoreReachable = true;
+      } catch (error: any) {
+        const msg = error instanceof Error ? error.message : String(error || '');
+        const code = typeof error?.code === 'string' ? error.code : '';
+        if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) {
+          // Expected on locked-down default rules when unauthenticated — proves server connectivity
+          firestoreReachable = true;
+        } else if (msg.includes('the client is offline') || code === 'unavailable') {
+          firestoreReachable = false;
+          initWarning = 'Firestore appears offline; local SQLite storage remains active.';
+        }
       }
-    }
-  };
-  void testConnection();
+    };
+    void testConnection();
+  } catch (error) {
+    appInstance = null;
+    dbInstance = null;
+    authInstance = null;
+    initWarning = error instanceof Error ? error.message : 'Firebase initialization failed; local SQLite remains active.';
+    console.warn('Firebase initialization skipped cleanly:', initWarning);
+  }
 }
 
-export const firebaseConfigured = hasValidConfig;
+export const firebaseConfigured = Boolean(hasValidConfig && appInstance && dbInstance && authInstance);
+export const firebaseInitWarning = initWarning;
+export const isFirestoreReachable = () => firestoreReachable;
 export const firebaseApp = appInstance;
 export const db = dbInstance;
 export const auth = authInstance;

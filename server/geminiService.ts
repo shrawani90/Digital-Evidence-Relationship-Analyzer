@@ -158,7 +158,7 @@ async function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callGeminiWithRetry<T>(operation: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function callGeminiWithRetry<T>(operation: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
