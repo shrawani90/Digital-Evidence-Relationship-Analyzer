@@ -11,10 +11,13 @@ import {
   runHybridDsctAnalysis,
   runDsctExplainer,
   runCharacterBuddyCompanion,
+  scanForensicCaseDocument,
   classifyGeminiError,
   CaseEvidenceContext,
   BuddyWorkspacePayload,
+  ScannedCaseDocumentResult,
 } from './server/geminiService.js';
+import { buildDeterministicCaseScan } from './server/deterministicCaseScanner.js';
 import {
   sendTransactionalEmail,
   getActiveEmailProvider,
@@ -32,7 +35,7 @@ const PORT = process.env.PORT || 3000;
 const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_COOKIE_NAME = 'dera_session';
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '18mb' }));
 
 // Session token lifetime (2 hours) and revocation store
 const TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
@@ -57,6 +60,10 @@ const resendRateTracker = new Map<string, { timestamps: number[]; lastSentAt: nu
 const verifyEmailRateTracker = new Map<string, number[]>();
 // Rate limit tracker for outbound case report / alert emails
 const reportEmailRateTracker = new Map<string, number[]>();
+// Rate limit tracker for multimodal case document scanning (per IP)
+const docScanRateTracker = new Map<string, number[]>();
+const DOC_SCAN_WINDOW_MS = 10 * 60 * 1000;
+const DOC_SCAN_MAX_PER_WINDOW = 15;
 // In-memory revoked token signatures (expires naturally after TOKEN_TTL_MS)
 const revokedTokens = new Map<string, number>();
 // Per-user token revocation timestamp (invalidates all tokens issued before password rotation)
@@ -104,6 +111,7 @@ const RESERVED_AUDIT_ACTIONS = new Set([
   'EXPORT_CASE_JSON',
   'EXPORT_CASE_CSV',
   'DEMO_DATA_SEEDED',
+  'CASE_DOCUMENT_SCANNED',
 ]);
 
 function normalizeEmail(email: unknown): string {
@@ -1725,6 +1733,396 @@ app.post('/api/db/cases/:caseId/export-audit', async (req: Request, res: Respons
   });
 });
 
+// === DOCUMENT-FIRST CASE REPORT INTAKE SCANNER (PDF, Images, DOCX/ODT, TXT/LOG/MD/CSV/JSON, Full Written Text) ===
+
+const MAX_SCAN_FILE_BYTES = 10 * 1024 * 1024; // 10 MB decoded file limit
+const MULTIMODAL_SCAN_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+const OFFICE_DOC_MIMES = new Set([
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.oasis.opendocument.text',
+]);
+const TEXT_DOC_MIMES = new Set([
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'text/x-log',
+  'application/json',
+  'message/rfc822',
+]);
+
+function inferMimeFromFilename(filename: string, rawMime: string): string {
+  const cleanMime = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  if (MULTIMODAL_SCAN_MIMES.has(cleanMime) || OFFICE_DOC_MIMES.has(cleanMime) || TEXT_DOC_MIMES.has(cleanMime)) {
+    return cleanMime;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === '.pdf') return 'application/pdf';
+  if (ext === '.png') return 'image/png';
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
+  if (ext === '.docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (ext === '.odt') return 'application/vnd.oasis.opendocument.text';
+  if (ext === '.md') return 'text/markdown';
+  if (ext === '.csv') return 'text/csv';
+  if (ext === '.json') return 'application/json';
+  if (ext === '.txt' || ext === '.log' || ext === '.eml' || ext === '.rtf') return 'text/plain';
+  return cleanMime || 'application/octet-stream';
+}
+
+function verifyMagicBytes(buf: Buffer, mime: string): boolean {
+  if (buf.length < 4) return false;
+  if (mime === 'application/pdf') {
+    return buf.subarray(0, 5).toString('ascii') === '%PDF-';
+  }
+  if (mime === 'image/png') {
+    return (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    );
+  }
+  if (mime === 'image/jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mime === 'image/webp') {
+    return (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  if (mime === 'image/gif') {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    return hdr === 'GIF87a' || hdr === 'GIF89a';
+  }
+  if (OFFICE_DOC_MIMES.has(mime)) {
+    return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05);
+  }
+  return true;
+}
+
+function extractOfficeDocumentText(
+  base64Data: string,
+  mode: 'office' | 'pdf' = 'office'
+): Promise<{ status: string; text?: string; message?: string }> {
+  return new Promise((resolve, reject) => {
+    const py = spawn('python3', [path.join(__dirname, 'server', 'doc_extract.py')]);
+    let stdout = '';
+    let stderr = '';
+    py.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    py.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    py.on('error', (err) => reject(err));
+    py.on('close', () => {
+      try {
+        resolve(JSON.parse(stdout || '{}'));
+      } catch {
+        reject(new Error(stderr || 'Unable to parse document contents.'));
+      }
+    });
+    py.stdin.write(JSON.stringify({ base64: base64Data, mode }));
+    py.stdin.end();
+  });
+}
+
+app.post('/api/cases/scan-document', async (req: Request, res: Response) => {
+  const authError = (req as any).authError as string | undefined;
+  if (authError) {
+    return res.status(401).json({
+      status: 'error',
+      error: {
+        code: 'VALIDATION_ERROR',
+        message:
+          authError === 'SESSION_EXPIRED'
+            ? 'Your session has expired. Please sign in again.'
+            : 'Invalid authentication token. Please sign in again.',
+        retryable: false,
+      },
+    });
+  }
+
+  // Per-IP rate limit to protect multimodal scanning resources
+  const ipKey = getClientIp(req);
+  const now = Date.now();
+  const recent = (docScanRateTracker.get(ipKey) || []).filter((ts) => now - ts < DOC_SCAN_WINDOW_MS);
+  if (recent.length >= DOC_SCAN_MAX_PER_WINDOW) {
+    const retryAfterSec = Math.max(10, Math.ceil((DOC_SCAN_WINDOW_MS - (now - recent[0])) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      status: 'error',
+      code: 'RATE_LIMITED',
+      retryAfterSec,
+      error: {
+        code: 'RATE_LIMITED',
+        message: `Document scan rate limit reached. Wait ${retryAfterSec} seconds before scanning another case report.`,
+        retryable: true,
+        retryAfterSec,
+      },
+    });
+  }
+  recent.push(now);
+  docScanRateTracker.set(ipKey, recent);
+
+  const actor = resolveRequestActor(req);
+  const { writtenText, file } = req.body || {};
+
+  const cleanWrittenText = typeof writtenText === 'string' ? writtenText.replace(/\0/g, '').trim() : '';
+  if (cleanWrittenText.length > 120000) {
+    return res.status(400).json({
+      status: 'error',
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Written case document exceeds the 120,000-character limit. Trim or upload as a file.',
+        retryable: false,
+      },
+    });
+  }
+
+  let fileName: string | undefined;
+  let resolvedMime: string | undefined;
+  let inlineBase64: string | undefined;
+  let inlineMimeType: string | undefined;
+  let extractedDocText: string | undefined;
+
+  if (file && typeof file === 'object') {
+    const rawName = typeof file.name === 'string' ? file.name.trim() : '';
+    const safeBaseName = path.basename(rawName).replace(/[^a-zA-Z0-9._ -]/g, '_').slice(0, 120) || 'uploaded_case_doc';
+    const rawBase64 = typeof file.base64 === 'string' ? file.base64.trim() : '';
+
+    if (!rawBase64) {
+      return res.status(400).json({
+        status: 'error',
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Uploaded file payload is empty.',
+          retryable: false,
+        },
+      });
+    }
+
+    const strippedB64 = rawBase64.replace(/^data:[^;]+;base64,/, '');
+    const buf = Buffer.from(strippedB64, 'base64');
+    if (buf.length === 0) {
+      return res.status(400).json({
+        status: 'error',
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Uploaded file could not be decoded.',
+          retryable: false,
+        },
+      });
+    }
+    if (buf.length > MAX_SCAN_FILE_BYTES) {
+      return res.status(413).json({
+        status: 'error',
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Uploaded file exceeds the 10 MB safety limit.',
+          retryable: false,
+        },
+      });
+    }
+
+    const mime = inferMimeFromFilename(safeBaseName, String(file.mimeType || ''));
+    if (!MULTIMODAL_SCAN_MIMES.has(mime) && !OFFICE_DOC_MIMES.has(mime) && !TEXT_DOC_MIMES.has(mime)) {
+      return res.status(400).json({
+        status: 'error',
+        error: {
+          code: 'VALIDATION_ERROR',
+          message:
+            'Unsupported file type. Upload a PDF, Word/ODT document (.docx, .odt), image (PNG, JPG, WEBP, GIF), or text/log file (.txt, .md, .csv, .json, .log, .eml).',
+          retryable: false,
+        },
+      });
+    }
+
+    if (!verifyMagicBytes(buf, mime)) {
+      return res.status(400).json({
+        status: 'error',
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: `File header does not match declared ${mime} format. Please upload an intact PDF, image, or document file.`,
+          retryable: false,
+        },
+      });
+    }
+
+    fileName = safeBaseName;
+    resolvedMime = mime;
+
+    if (MULTIMODAL_SCAN_MIMES.has(mime)) {
+      inlineBase64 = strippedB64;
+      inlineMimeType = mime;
+    } else if (OFFICE_DOC_MIMES.has(mime)) {
+      try {
+        const docRes = await extractOfficeDocumentText(strippedB64);
+        if (docRes.status !== 'success' || !docRes.text?.trim()) {
+          return res.status(400).json({
+            status: 'error',
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: docRes.message || 'No readable text found inside the uploaded Office document.',
+              retryable: false,
+            },
+          });
+        }
+        extractedDocText = docRes.text;
+      } catch (err: any) {
+        return res.status(400).json({
+          status: 'error',
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: err?.message || 'Unable to extract text from uploaded Office document.',
+            retryable: false,
+          },
+        });
+      }
+    } else {
+      extractedDocText = buf.toString('utf-8').replace(/\0/g, '').trim().slice(0, 100000);
+    }
+  }
+
+  if (!inlineBase64 && !extractedDocText && cleanWrittenText.length < 20) {
+    return res.status(400).json({
+      status: 'error',
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Upload a case file (PDF, document, image) or paste at least 20 characters of case history before scanning.',
+        retryable: false,
+      },
+    });
+  }
+
+  try {
+    let scanned: ScannedCaseDocumentResult;
+    let usedDeterministicFallback = false;
+
+    try {
+      scanned = await scanForensicCaseDocument({
+        writtenText: cleanWrittenText || undefined,
+        extractedDocText,
+        fileName,
+        fileMimeType: resolvedMime,
+        inlineBase64,
+        inlineMimeType,
+      });
+    } catch (scanErr: unknown) {
+      const classified = classifyGeminiError(scanErr);
+      if (classified.code !== 'RATE_LIMITED') {
+        throw scanErr;
+      }
+
+      // Graceful HTTP 429 / quota fallback: extract embedded PDF text safely in-memory if needed,
+      // then run deterministic entity/relation/timeline/IOC extraction so the investigator is never blocked.
+      let fallbackDocText = extractedDocText;
+      if (!fallbackDocText && resolvedMime === 'application/pdf' && inlineBase64) {
+        try {
+          const pdfRes = await extractOfficeDocumentText(inlineBase64, 'pdf');
+          if (pdfRes.status === 'success' && pdfRes.text?.trim()) {
+            fallbackDocText = pdfRes.text;
+          }
+        } catch {
+          // Non-blocking: scanned/image-only PDFs still produce an editable fallback intake
+        }
+      }
+
+      scanned = buildDeterministicCaseScan({
+        writtenText: cleanWrittenText || undefined,
+        extractedDocText: fallbackDocText,
+        fileName,
+        fileMimeType: resolvedMime,
+        retryAfterSec: classified.retryAfterSec,
+        rateLimitReason: classified.message,
+      });
+      usedDeterministicFallback = true;
+    }
+
+    // Run deterministic Python DSCT pre-check so the review screen immediately reports R+ multi-hop paths & Regex IOCs
+    let dsctPreview: {
+      indirectPathsCount: number;
+      regexIocCount: number;
+      sampleIndirectChains: Array<{ source: string; target: string; hops: number; path: string[] }>;
+    } | null = null;
+
+    if (scanned.entities.length > 0) {
+      try {
+        const det = await runPythonDSCT({
+          entities: scanned.entities,
+          relations: scanned.relations,
+          logs_text: scanned.sampleLogs || '',
+          dfa_sequence: 's a l e x',
+          cfg_line: '2026-03-24T14:32:00 [ALERT] user:alice accessed file:passwords.kdbx | ip=192.168.1.105',
+          pda_input: '{ [ ( payload.kdbx ) ] }',
+        });
+        const indirect = Array.isArray(det?.relations_and_closure?.indirect_connections)
+          ? det.relations_and_closure.indirect_connections
+          : [];
+        const regexIocCount = Object.values(det?.regex_analysis || {}).reduce(
+          (sum: number, cat: any) => sum + (Number(cat?.count) || 0),
+          0
+        );
+        dsctPreview = {
+          indirectPathsCount: indirect.length,
+          regexIocCount,
+          sampleIndirectChains: indirect.slice(0, 5).map((p: any) => ({
+            source: p.source,
+            target: p.target,
+            hops: p.hops,
+            path: p.path,
+          })),
+        };
+      } catch {
+        // Non-blocking preview check
+      }
+    }
+
+    const modeTag = usedDeterministicFallback ? ' [deterministic 429 fallback]' : '';
+    const audit = await safeRecordAuditLog({
+      case_id: null,
+      actor: { id: actor.id, name: actor.name, role: actor.role },
+      action: 'CASE_DOCUMENT_SCANNED',
+      target_type: 'case_intake',
+      target_id: fileName || 'written_case_report',
+      details: `Scanned ${fileName ? `"${fileName}" (${resolvedMime})` : 'written case report'}${modeTag} -> "${scanned.title}" (${scanned.entities.length} entities, ${scanned.relations.length} links${dsctPreview ? `, ${dsctPreview.indirectPathsCount} R+ paths, ${dsctPreview.regexIocCount} IOCs` : ''})`,
+    });
+
+    return res.json({
+      status: 'success',
+      scan: scanned,
+      dsctPreview,
+      audit,
+    });
+  } catch (err: unknown) {
+    const aiErr = classifyGeminiError(err);
+    await safeRecordAuditLog({
+      case_id: null,
+      actor: { id: actor.id, name: actor.name, role: actor.role },
+      action: 'AI_REQUEST_FAILED',
+      target_type: 'case_intake',
+      target_id: fileName || 'written_case_report',
+      details: `Case document scan failed (${aiErr.code}): ${aiErr.message.slice(0, 180)}`,
+    });
+    const httpStatus = aiErr.code === 'RATE_LIMITED' ? 429 : aiErr.code === 'MISSING_API_KEY' ? 503 : 502;
+    return res.status(httpStatus).json({ status: 'error', error: aiErr });
+  }
+});
+
 // === FACT-GROUNDED AI & HYBRID DSCT ROUTES (Server-Side Gemini API) ===
 
 const ALLOWED_INVESTIGATE_MODES = new Set([
@@ -2070,6 +2468,46 @@ app.post('/api/ai/buddy', async (req: Request, res: Response) => {
     const httpStatus = aiErr.code === 'RATE_LIMITED' ? 429 : aiErr.code === 'MISSING_API_KEY' ? 503 : 502;
     return res.status(httpStatus).json({ status: 'error', error: aiErr, audit });
   }
+});
+
+// Generate and serve the Project Overview & Technical Guide PDF
+app.get('/api/project-overview.pdf', (req: Request, res: Response) => {
+  const py = spawn('python3', [path.join(__dirname, 'server', 'project_pdf.py')]);
+  const chunks: Buffer[] = [];
+  let stderr = '';
+
+  py.stdout.on('data', (chunk: Buffer) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  });
+  py.stderr.on('data', (d) => {
+    stderr += d.toString();
+  });
+  py.on('error', () => {
+    if (!res.headersSent) {
+      res.status(500).json({ status: 'error', message: 'Failed to generate Project Overview PDF.' });
+    }
+  });
+  py.on('close', (code) => {
+    if (res.headersSent) return;
+    if (code !== 0 || chunks.length === 0) {
+      res.status(500).json({
+        status: 'error',
+        message: stderr.trim() || 'Failed to generate Project Overview PDF.',
+      });
+      return;
+    }
+    const pdfBuffer = Buffer.concat(chunks);
+    const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `${disposition}; filename="Digital_Evidence_Relationship_Analyzer_Overview.pdf"`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Length', String(pdfBuffer.length));
+    res.send(pdfBuffer);
+  });
 });
 
 // Run Python unit test suite

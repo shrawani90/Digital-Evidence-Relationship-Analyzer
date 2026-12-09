@@ -23,7 +23,9 @@ import {
   Search,
   FileSpreadsheet,
   RotateCcw,
+  ScanSearch,
 } from 'lucide-react';
+import { CaseDocumentIntake } from './CaseDocumentIntake';
 
 export type CaseStarterTemplate = 'minimal' | 'intrusion' | 'blank';
 
@@ -48,6 +50,7 @@ interface CaseDashboardModalProps {
   onDeleteCase?: (caseStudy: CaseStudy) => Promise<{ ok: boolean; error?: string }>;
   onSeedDemoData?: () => Promise<{ ok: boolean; message?: string; error?: string }>;
   onExportCaseSnapshot?: (caseStudy: CaseStudy, format: 'json' | 'csv') => void;
+  onQuickSwitchToInvestigator?: () => Promise<void>;
   onOpenAuth?: () => void;
   onClose: () => void;
 }
@@ -202,10 +205,12 @@ export const CaseDashboardModal: React.FC<CaseDashboardModalProps> = ({
   onDeleteCase,
   onSeedDemoData,
   onExportCaseSnapshot,
+  onQuickSwitchToInvestigator,
   onOpenAuth,
   onClose,
 }) => {
   const [showCreateForm, setShowCreateForm] = useState(initialShowCreate);
+  const [createMode, setCreateMode] = useState<'document' | 'manual'>('document');
   const [title, setTitle] = useState('');
   const [presetType, setPresetType] = useState(INCIDENT_PRESETS[0]);
   const [customIncidentType, setCustomIncidentType] = useState('');
@@ -264,6 +269,7 @@ export const CaseDashboardModal: React.FC<CaseDashboardModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setShowCreateForm(initialShowCreate);
+      setCreateMode('document');
       setFormError(null);
       setActionNotice(null);
       setConfirmDeleteId(null);
@@ -363,11 +369,11 @@ export const CaseDashboardModal: React.FC<CaseDashboardModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-white tracking-tight truncate">
-                {showCreateForm ? 'Create New Forensic Case' : 'Forensic Case Dashboard'}
+                {showCreateForm ? 'Add & Scan Forensic Case Report' : 'Forensic Case Dashboard'}
               </h2>
               <p className="text-xs text-slate-400">
                 {showCreateForm
-                  ? 'Initialize a persistent SQLite case file with starter evidence & chain-of-custody logging'
+                  ? 'Upload an official case PDF, document, image, or full written history to scan, check, and build the graph'
                   : 'Switch active investigations or open a new forensic case file'}
               </p>
             </div>
@@ -454,45 +460,100 @@ export const CaseDashboardModal: React.FC<CaseDashboardModalProps> = ({
         <div className="p-6 overflow-y-auto space-y-5 flex-1">
           {showCreateForm ? (
             <div className="space-y-5">
-              {/* RBAC notice for Viewer / Guest users */}
-              {!canCreateCase && (
-                <div className="bg-amber-950/35 border border-amber-800/60 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-2.5 text-xs text-amber-200">
-                    <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="space-y-0.5">
-                      <p className="font-semibold text-amber-100">
-                        Investigator or Administrator Session Required
-                      </p>
-                      <p className="text-amber-200/80 leading-relaxed">
-                        You are signed in as{' '}
-                        <span className="font-medium text-amber-100">{currentUser.name}</span> (
-                        <span className="font-mono uppercase">{currentUser.role}</span>). Creating a new
-                        case writes to SQLite and the chain-of-custody audit log.
-                      </p>
-                    </div>
-                  </div>
-                  {onOpenAuth && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenAuth();
-                      }}
-                      className="flex items-center justify-center gap-1.5 h-8 px-3.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-600/60 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
-                    >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      <span>Sign In as Investigator</span>
-                    </button>
-                  )}
+              {/* Segmented Intake Mode Switch: Document Upload/Scan (Default) vs Manual Entry */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center p-1 rounded-lg bg-[#080C14] border border-[#1C2636] text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setCreateMode('document')}
+                    className={`flex items-center gap-1.5 h-7 px-3 rounded-md font-medium transition-colors whitespace-nowrap ${
+                      createMode === 'document'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <ScanSearch className="w-3.5 h-3.5" />
+                    <span>Upload &amp; Scan Case Document</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreateMode('manual')}
+                    className={`flex items-center gap-1.5 h-7 px-3 rounded-md font-medium transition-colors whitespace-nowrap ${
+                      createMode === 'manual'
+                        ? 'bg-[#1A2438] text-white border border-[#2E3F5C]'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5" />
+                    <span>Manual / Templates</span>
+                  </button>
                 </div>
-              )}
+                <span className="text-[11px] text-slate-500">
+                  {createMode === 'document'
+                    ? 'PDF · Word/ODT · Scanned Images · Full Written Report'
+                    : 'Quick manual case creation with starter graph templates'}
+                </span>
+              </div>
 
-              {formError && (
-                <div className="bg-rose-950/40 border border-rose-800/70 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-rose-200">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                  <span className="leading-relaxed">{formError}</span>
-                </div>
-              )}
+              {createMode === 'document' ? (
+                <CaseDocumentIntake
+                  currentUser={currentUser}
+                  onCreateCase={onCreateCase}
+                  onQuickSwitchToInvestigator={onQuickSwitchToInvestigator}
+                  onOpenAuth={
+                    onOpenAuth
+                      ? () => {
+                          onClose();
+                          onOpenAuth();
+                        }
+                      : undefined
+                  }
+                  onCancel={() => {
+                    setShowCreateForm(false);
+                    setFormError(null);
+                  }}
+                />
+              ) : (
+                <>
+                  {/* RBAC notice for Viewer / Guest users */}
+                  {!canCreateCase && (
+                    <div className="bg-amber-950/35 border border-amber-800/60 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5 text-xs text-amber-200">
+                        <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                          <p className="font-semibold text-amber-100">
+                            Investigator or Administrator Session Required
+                          </p>
+                          <p className="text-amber-200/80 leading-relaxed">
+                            You are signed in as{' '}
+                            <span className="font-medium text-amber-100">{currentUser.name}</span> (
+                            <span className="font-mono uppercase">{currentUser.role}</span>). Creating a new
+                            case writes to SQLite and the chain-of-custody audit log.
+                          </p>
+                        </div>
+                      </div>
+                      {onOpenAuth && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenAuth();
+                          }}
+                          className="flex items-center justify-center gap-1.5 h-8 px-3.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-600/60 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>Sign In as Investigator</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {formError && (
+                    <div className="bg-rose-950/40 border border-rose-800/70 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-rose-200">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      <span className="leading-relaxed">{formError}</span>
+                    </div>
+                  )}
 
               <form onSubmit={handleSubmit} className="space-y-5">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -684,6 +745,8 @@ export const CaseDashboardModal: React.FC<CaseDashboardModalProps> = ({
                   </div>
                 </div>
               </form>
+                </>
+              )}
             </div>
           ) : (
             /* Case Portfolio Grid with Switch, Clone, Delete (RBAC), and Snapshot Export */

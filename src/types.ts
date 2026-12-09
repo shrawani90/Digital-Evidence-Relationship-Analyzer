@@ -433,4 +433,48 @@ export interface DsctGraphHighlight {
   focusPath?: { source: string; target: string };
 }
 
+export interface ScannedDocumentCheck {
+  label: string;
+  status: 'passed' | 'warning' | 'info';
+  detail: string;
+}
 
+export interface ScannedTimelineEvent {
+  timestamp: string;
+  actor: string;
+  summary: string;
+}
+
+export interface ScannedDsctPreview {
+  indirectPathsCount: number;
+  regexIocCount: number;
+  sampleIndirectChains: Array<{
+    source: string;
+    target: string;
+    hops: number;
+    path: string[];
+  }>;
+}
+
+export interface CaseDocumentScanResult {
+  model: string;
+  extractionMode?: 'ai' | 'deterministic_fallback';
+  fallbackNotice?: {
+    reason: 'RATE_LIMITED';
+    httpStatus: 429;
+    message: string;
+    retryAfterSec?: number;
+  };
+  scannedAt: string;
+  documentTypeDetected: string;
+  sourceSummary: string;
+  title: string;
+  incidentType: string;
+  description: string;
+  entities: EvidenceEntity[];
+  relations: EvidenceRelation[];
+  sampleLogs: string;
+  timeline: ScannedTimelineEvent[];
+  checks: ScannedDocumentCheck[];
+  evidenceGaps: string[];
+}

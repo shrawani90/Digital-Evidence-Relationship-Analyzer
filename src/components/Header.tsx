@@ -27,6 +27,7 @@ import {
   Lock,
   ShieldCheck,
   UserCheck,
+  FileDown,
 } from 'lucide-react';
 
 export type ActiveTab =
@@ -167,6 +168,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [isDsctMenuOpen, setIsDsctMenuOpen] = useState(false);
   const [isRoleMenuOpen, setIsRoleMenuOpen] = useState(false);
   const [switchingRole, setSwitchingRole] = useState<DemoRoleTarget | null>(null);
+  const [downloadingProjectPdf, setDownloadingProjectPdf] = useState(false);
 
   const dsctDropdownRef = useRef<HTMLDivElement>(null);
   const roleDropdownRef = useRef<HTMLDivElement>(null);
@@ -214,6 +216,28 @@ export const Header: React.FC<HeaderProps> = ({
       setIsRoleMenuOpen(false);
     } finally {
       setSwitchingRole(null);
+    }
+  };
+
+  const handleDownloadProjectPdf = async () => {
+    if (downloadingProjectPdf) return;
+    setDownloadingProjectPdf(true);
+    try {
+      const res = await fetch('/api/project-overview.pdf', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Digital_Evidence_Relationship_Analyzer_Overview.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch {
+      // Fallback: silent catch, user can retry
+    } finally {
+      setDownloadingProjectPdf(false);
     }
   };
 
@@ -311,6 +335,20 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <History className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="hidden xl:inline">Audit Log</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadProjectPdf}
+              disabled={downloadingProjectPdf}
+              className="flex items-center gap-1.5 h-7 px-2 xl:px-2.5 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-[#141E30] transition-colors whitespace-nowrap disabled:opacity-50"
+              title="Download Project Overview & Architecture Guide (PDF)"
+            >
+              {downloadingProjectPdf ? (
+                <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+              ) : (
+                <FileDown className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              )}
+              <span className="hidden 2xl:inline">Project PDF</span>
             </button>
           </div>
 

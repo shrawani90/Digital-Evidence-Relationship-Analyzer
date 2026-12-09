@@ -324,7 +324,72 @@ class TestAuthRbacAndEmailVerification(unittest.TestCase):
         self.assertIn("DEMO_DATA_SEEDED", actions)
         self.assertIn("SYSTEM_INITIALIZATION", actions)
 
+    def test_docx_text_extractor_and_archive_safety_guards(self):
+        import io
+        import zipfile
+        import doc_extract
+
+        # Build a valid minimal DOCX in memory
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "word/document.xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    '<w:body>'
+                    '<w:p><w:r><w:t>Official Incident Report: Case Meridian</w:t></w:r></w:p>'
+                    '<w:p><w:r><w:t>Suspect Viktor Hale accessed FIN-DB-02 from 198.51.100.84.</w:t></w:r></w:p>'
+                    '</w:body></w:document>'
+                ),
+            )
+        extracted = doc_extract.extract_docx_text(buf.getvalue())
+        self.assertIn("Official Incident Report: Case Meridian", extracted)
+        self.assertIn("198.51.100.84", extracted)
+
+        # Reject non-ZIP corrupted payloads
+        with self.assertRaises(ValueError):
+            doc_extract.extract_docx_text(b"not a valid zip archive")
+
+        # Reject archives without readable XML document body
+        empty_zip = io.BytesIO()
+        with zipfile.ZipFile(empty_zip, "w") as zf:
+            zf.writestr("random.txt", "hello")
+        with self.assertRaises(ValueError):
+            doc_extract.extract_docx_text(empty_zip.getvalue())
+
+    def test_pdf_text_extractor_and_safety_guards(self):
+        import zlib
+        import doc_extract
+
+        # Build a valid minimal PDF with a FlateDecode text stream
+        stream_content = (
+            b"BT /F1 12 Tf (OFFICIAL INCIDENT REPORT IR-2026-429: Payroll Exfiltration) Tj "
+            b"[(Suspect Viktor Hale accessed ) -10 (FIN-DB-02 from 198.51.100.84)] TJ ET"
+        )
+        compressed = zlib.compress(stream_content)
+        pdf_bytes = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Title (Case Meridian 429 Test) >> endobj\n"
+            b"2 0 obj << /Filter /FlateDecode /Length "
+            + str(len(compressed)).encode("ascii")
+            + b" >>\nstream\n"
+            + compressed
+            + b"\nendstream\nendobj\n%%EOF\n"
+        )
+
+        extracted = doc_extract.extract_pdf_text(pdf_bytes)
+        self.assertIn("Case Meridian 429 Test", extracted)
+        self.assertIn("IR-2026-429", extracted)
+        self.assertIn("198.51.100.84", extracted)
+        self.assertIn("FIN-DB-02", extracted)
+
+        # Reject non-PDF spoofed payload
+        with self.assertRaises(ValueError):
+            doc_extract.extract_pdf_text(b"NOT_A_PDF_HEADER")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

@@ -38,7 +38,9 @@ import {
   Send,
   ShieldAlert,
   Clock,
+  ScanSearch,
 } from 'lucide-react';
+import { CaseDocumentIntake, IntakeCasePayload } from './CaseDocumentIntake';
 
 interface CaseReportModalProps {
   currentCase: CaseStudy;
@@ -46,6 +48,9 @@ interface CaseReportModalProps {
   relations: EvidenceRelation[];
   dsctData: DSCTAnalysisResponse | null;
   currentUser: User;
+  onCreateCase?: (payload: IntakeCasePayload) => Promise<{ ok: boolean; error?: string }>;
+  onQuickSwitchToInvestigator?: () => Promise<void>;
+  onOpenAuth?: () => void;
   onClose: () => void;
 }
 
@@ -55,9 +60,12 @@ export const CaseReportModal: React.FC<CaseReportModalProps> = ({
   relations,
   dsctData,
   currentUser,
+  onCreateCase,
+  onQuickSwitchToInvestigator,
+  onOpenAuth,
   onClose,
 }) => {
-  const [activeReportTab, setActiveReportTab] = useState<'report' | 'tests' | 'syllabus' | 'demo_script'>('report');
+  const [activeReportTab, setActiveReportTab] = useState<'report' | 'ingest' | 'tests' | 'syllabus' | 'demo_script'>('report');
   const [testResults, setTestResults] = useState<TestSuiteResult | null>(null);
   const [isRunningTests, setIsRunningTests] = useState<boolean>(false);
 
@@ -307,17 +315,28 @@ export const CaseReportModal: React.FC<CaseReportModalProps> = ({
             <FileText className="w-5 h-5" />
             <h3 className="font-semibold text-white text-base">Forensic Evidence & DSCT Case Documentation</h3>
           </div>
-          <div className="flex items-center gap-2 print:hidden">
+          <div className="flex items-center gap-2 print:hidden shrink-0">
+            {onCreateCase && activeReportTab !== 'ingest' && (
+              <button
+                type="button"
+                onClick={() => setActiveReportTab('ingest')}
+                className="flex items-center gap-1.5 h-8 px-3 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg transition-colors whitespace-nowrap"
+                title="Upload a PDF, document, image, or full written case history to scan and generate a graph"
+              >
+                <ScanSearch className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Upload &amp; Scan Case</span>
+              </button>
+            )}
             <button
               onClick={handlePrint}
-              className="flex items-center gap-1.5 h-8 px-3 text-xs font-medium bg-[#121A29] hover:bg-[#1A2438] border border-[#1C2636] text-slate-200 rounded-lg transition-colors"
+              className="flex items-center gap-1.5 h-8 px-3 text-xs font-medium bg-[#121A29] hover:bg-[#1A2438] border border-[#1C2636] text-slate-200 rounded-lg transition-colors whitespace-nowrap"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>Print</span>
+              <span className="hidden sm:inline">Print</span>
             </button>
             <button
               onClick={handleDownloadMarkdown}
-              className="flex items-center gap-1.5 h-8 px-3 text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-colors"
+              className="flex items-center gap-1.5 h-8 px-3 text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export .MD</span>
@@ -332,18 +351,29 @@ export const CaseReportModal: React.FC<CaseReportModalProps> = ({
         </div>
 
         {/* Sub-Tabs */}
-        <div className="flex items-center gap-2 px-6 pt-3 bg-[#0A0F19] border-b border-[#1C2636] text-xs font-medium print:hidden">
+        <div className="flex items-center gap-2 px-6 pt-3 bg-[#0A0F19] border-b border-[#1C2636] text-xs font-medium print:hidden overflow-x-auto scrollbar-none">
           <button
             onClick={() => setActiveReportTab('report')}
-            className={`pb-2.5 px-2 border-b-2 transition-colors ${
+            className={`pb-2.5 px-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeReportTab === 'report' ? 'border-indigo-500 text-white font-semibold' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
             Forensic Findings Report
           </button>
+          {onCreateCase && (
+            <button
+              onClick={() => setActiveReportTab('ingest')}
+              className={`pb-2.5 px-2 border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                activeReportTab === 'ingest' ? 'border-emerald-400 text-white font-semibold' : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <ScanSearch className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Add &amp; Scan Case Report</span>
+            </button>
+          )}
           <button
             onClick={() => setActiveReportTab('tests')}
-            className={`pb-2.5 px-2 border-b-2 transition-colors ${
+            className={`pb-2.5 px-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeReportTab === 'tests' ? 'border-indigo-500 text-white font-semibold' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -351,7 +381,7 @@ export const CaseReportModal: React.FC<CaseReportModalProps> = ({
           </button>
           <button
             onClick={() => setActiveReportTab('syllabus')}
-            className={`pb-2.5 px-2 border-b-2 transition-colors ${
+            className={`pb-2.5 px-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeReportTab === 'syllabus' ? 'border-indigo-500 text-white font-semibold' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -359,7 +389,7 @@ export const CaseReportModal: React.FC<CaseReportModalProps> = ({
           </button>
           <button
             onClick={() => setActiveReportTab('demo_script')}
-            className={`pb-2.5 px-2 border-b-2 transition-colors ${
+            className={`pb-2.5 px-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeReportTab === 'demo_script' ? 'border-indigo-500 text-white font-semibold' : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
@@ -674,6 +704,24 @@ export const CaseReportModal: React.FC<CaseReportModalProps> = ({
                 </ul>
               </div>
             </>
+          )}
+
+          {/* Subtab 1B: Upload, Scan & Build Graph from Official Case Document */}
+          {activeReportTab === 'ingest' && onCreateCase && (
+            <CaseDocumentIntake
+              currentUser={currentUser}
+              onCreateCase={onCreateCase}
+              onQuickSwitchToInvestigator={onQuickSwitchToInvestigator}
+              onOpenAuth={
+                onOpenAuth
+                  ? () => {
+                      onClose();
+                      onOpenAuth();
+                    }
+                  : undefined
+              }
+              onCancel={() => setActiveReportTab('report')}
+            />
           )}
 
           {/* Subtab 2: Python Unit Test Runner */}

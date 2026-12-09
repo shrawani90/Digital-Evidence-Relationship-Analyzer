@@ -74,6 +74,16 @@ function classifyAuditEntry(entry: AuditLogEntry): StatusPresentation {
       category: 'email',
     };
   }
+  if (act.includes('CASE_DOCUMENT_SCANNED')) {
+    const isFallback = details.includes('deterministic 429 fallback');
+    return {
+      label: isFallback ? 'HTTP 200 · Doc Fallback' : 'HTTP 200 · Doc Scanned',
+      classes: isFallback
+        ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
+        : 'bg-cyan-950/70 text-cyan-300 border-cyan-700/70',
+      category: 'cases',
+    };
+  }
   if (act.includes('DEMO_DATA_SEED')) {
     return {
       label: 'HTTP 200 · Demo Seeded',

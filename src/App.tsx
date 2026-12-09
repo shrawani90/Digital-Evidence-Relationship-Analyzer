@@ -409,11 +409,13 @@ export default function App() {
     setSelectedEntityId(null);
     setActiveGraphPath(null);
     setDsctHighlight(null);
+    setActiveTab('graph');
     setIsCaseDashboardOpen(false);
+    setIsReportOpen(false);
     setCaseDashboardCreateMode(false);
     setVerificationToast({
       type: 'success',
-      message: `Created forensic case "${createdCase.title}" (${createdCase.entities.length} entities, ${createdCase.relations.length} links).`,
+      message: `Created forensic case "${createdCase.title}" (${createdCase.entities.length} entities, ${createdCase.relations.length} links) and built the Evidence Graph.`,
     });
 
     return { ok: true };
@@ -1011,7 +1013,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Case Report Modal */}
+      {/* Case Report Modal (Findings Report + Upload & Scan Case Report) */}
       {isReportOpen && (
         <CaseReportModal
           currentCase={activeCase}
@@ -1019,6 +1021,9 @@ export default function App() {
           relations={relations}
           dsctData={dsctData}
           currentUser={currentUser}
+          onCreateCase={handleCreateCase}
+          onQuickSwitchToInvestigator={() => handleQuickSwitchRole('investigator')}
+          onOpenAuth={() => setIsAuthOpen(true)}
           onClose={() => setIsReportOpen(false)}
         />
       )}
@@ -1055,6 +1060,7 @@ export default function App() {
         onDeleteCase={handleDeleteCase}
         onSeedDemoData={handleSeedDemoData}
         onExportCaseSnapshot={handleExportCaseSnapshot}
+        onQuickSwitchToInvestigator={() => handleQuickSwitchRole('investigator')}
         onOpenAuth={() => setIsAuthOpen(true)}
         onClose={() => {
           setIsCaseDashboardOpen(false);

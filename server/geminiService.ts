@@ -106,7 +106,15 @@ export function classifyGeminiError(err: unknown): AiErrorPayload {
     };
   }
 
-  if (status === 429 || rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.toLowerCase().includes('rate limit')) {
+  const lowerMessage = rawMessage.toLowerCase();
+  if (
+    status === 429 ||
+    rawMessage.includes('429') ||
+    rawMessage.includes('RESOURCE_EXHAUSTED') ||
+    lowerMessage.includes('rate limit') ||
+    lowerMessage.includes('too many requests') ||
+    lowerMessage.includes('quota')
+  ) {
     return {
       code: 'RATE_LIMITED',
       message: 'AI service is temporarily rate-limited (HTTP 429). Deterministic DSCT engines remain active; retry shortly or check quota in Settings > Secrets.',
@@ -774,4 +782,383 @@ export async function runCharacterBuddyCompanion(params: {
     suggestedQuestions: Array.isArray(parsed.suggestedQuestions) ? parsed.suggestedQuestions.slice(0, 3) : [],
   };
 }
+
+export interface ScannedDocumentCheck {
+  label: string;
+  status: 'passed' | 'warning' | 'info';
+  detail: string;
+}
+
+export interface ScannedTimelineEvent {
+  timestamp: string;
+  actor: string;
+  summary: string;
+}
+
+export interface ScannedCaseEntity {
+  id: string;
+  name: string;
+  type: 'person' | 'device' | 'file' | 'account' | 'event' | 'ip';
+  description: string;
+  timestamp: string;
+}
+
+export interface ScannedCaseRelation {
+  id: string;
+  source: string;
+  target: string;
+  label: string;
+  confidence: number;
+  timestamp: string;
+}
+
+export interface ScannedCaseDocumentResult {
+  model: string;
+  extractionMode?: 'ai' | 'deterministic_fallback';
+  fallbackNotice?: {
+    reason: 'RATE_LIMITED';
+    httpStatus: 429;
+    message: string;
+    retryAfterSec?: number;
+  };
+  scannedAt: string;
+  documentTypeDetected: string;
+  sourceSummary: string;
+  title: string;
+  incidentType: string;
+  description: string;
+  entities: ScannedCaseEntity[];
+  relations: ScannedCaseRelation[];
+  sampleLogs: string;
+  timeline: ScannedTimelineEvent[];
+  checks: ScannedDocumentCheck[];
+  evidenceGaps: string[];
+}
+
+const ALLOWED_ENTITY_TYPES = new Set(['person', 'device', 'file', 'account', 'event', 'ip']);
+
+function sanitizeEntityId(raw: string, fallbackIndex: number): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return cleaned || `Entity_${fallbackIndex + 1}`;
+}
+
+export async function scanForensicCaseDocument(params: {
+  writtenText?: string;
+  extractedDocText?: string;
+  fileName?: string;
+  fileMimeType?: string;
+  inlineBase64?: string;
+  inlineMimeType?: string;
+}): Promise<ScannedCaseDocumentResult> {
+  const ai = getGeminiClient();
+
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+
+  if (params.inlineBase64 && params.inlineMimeType) {
+    parts.push({
+      inlineData: {
+        mimeType: params.inlineMimeType,
+        data: params.inlineBase64,
+      },
+    });
+  }
+
+  const textSections: string[] = [];
+  if (params.fileName) {
+    textSections.push(`UPLOADED FILE METADATA: filename="${params.fileName}", mimeType="${params.fileMimeType || 'unknown'}"`);
+  }
+  if (params.extractedDocText && params.extractedDocText.trim()) {
+    textSections.push(`EXTRACTED DOCUMENT CONTENT:\n${params.extractedDocText.trim().slice(0, 65000)}`);
+  }
+  if (params.writtenText && params.writtenText.trim()) {
+    textSections.push(`WRITTEN CASE HISTORY / OFFICIAL ISSUE REPORT:\n${params.writtenText.trim().slice(0, 65000)}`);
+  }
+
+  textSections.push(
+    [
+      'SCAN & EXTRACTION DIRECTIVE:',
+      '1. Read the entire uploaded document (PDF, scanned image, Office document, log file) and/or full written official case history thoroughly.',
+      '2. Extract a structured digital forensic case ready to build a directed Evidence Graph and run Discrete Structures & Computability Theory (DSCT) analysis (Set Theory, Warshall Transitive Closure R+, Automata, Regex IOCs, CFG, PDA).',
+      '3. Identify all concrete entities from the document (4 to 24 entities when present) using strictly these 6 types: "person", "device", "file", "account", "event", "ip". Give each entity a short, clean, unique machine ID (e.g., "Suspect_Kovacs", "Host_FIN01", "File_PayrollDB", "IP_185_220_101_44") and a clear human display name.',
+      '4. Extract concrete directed forensic relationships (edges) linking those exact entity IDs (e.g., "logged_into", "accessed", "modified", "executed", "exfiltrated_to", "connected_to", "owns", "transferred_to", "phished", "authorized"). Ensure every relation "source" and "target" matches an extracted entity "id" exactly and avoid self-loops unless explicitly stated. Aim to preserve multi-hop causal chains (A -> B -> C -> D) present in the report so Roy-Warshall transitive closure reveals indirect links.',
+      '5. Extract or reconstruct exact raw forensic log lines (IPs, emails, SHA-256/MD5 hashes, file paths, ISO timestamps, alert lines) verbatim from the source into "sampleLogs" (newline-separated, max 35 lines) so the Unit 4 Regex IOC extractor works immediately.',
+      '6. Populate "timeline" chronologically from dates/times stated in the report.',
+      '7. Populate "checks" with 3-5 concrete document verification checks (e.g. Document Authenticity/Format Parsed, Entity & Chain Coverage, Timestamp Consistency, IOC Indicators Extracted) and "evidenceGaps" with any missing timestamps, unattributed actors, or ambiguous links.',
+      '8. STRICT FACTUALITY: Never fabricate entities, IP addresses, hashes, or events that do not appear in the provided document or text.',
+    ].join('\n')
+  );
+
+  parts.push({ text: textSections.join('\n\n') });
+
+  const systemInstruction = [
+    'You are a Senior Digital Forensics Case Intake & Document Scanner.',
+    'Your job is to accurately scan official incident reports, legal/CERT issue documents, PDFs, screenshots, logs, and full written case histories, and convert them into a verified structured forensic entity-relationship graph.',
+    'Never hallucinate people, IPs, hashes, files, or dates not grounded in the provided document.',
+  ].join('\n');
+
+  const response = await callGeminiWithRetry(
+    () =>
+      ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: { parts },
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              documentTypeDetected: {
+                type: Type.STRING,
+                description: 'Detected document format/genre (e.g. Official Incident Report PDF, Handwritten/Scanned Exhibit, SOC Investigation Dossier, Email/Log Transcript).',
+              },
+              sourceSummary: {
+                type: Type.STRING,
+                description: '1-2 sentence overview of what the scanner read from the source document/image/text.',
+              },
+              title: {
+                type: Type.STRING,
+                description: 'Concise forensic case title (5 to 95 characters).',
+              },
+              incidentType: {
+                type: Type.STRING,
+                description: 'Incident classification (e.g. Ransomware & Lateral Movement, Insider Threat & Data Exfiltration, Financial & Wire Fraud, Cloud Account Compromise, Unauthorized Access).',
+              },
+              description: {
+                type: Type.STRING,
+                description: 'Concise executive case history summary (2-5 sentences, <= 900 chars).',
+              },
+              entities: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING, description: 'Short unique alphanumeric/underscore ID (e.g. Suspect_01, Laptop_Corp04).' },
+                    name: { type: Type.STRING, description: 'Human-readable entity label.' },
+                    type: { type: Type.STRING, description: 'One of: person, device, file, account, event, ip.' },
+                    description: { type: Type.STRING, description: 'Concise forensic role or context from the document.' },
+                    timestamp: { type: Type.STRING, description: 'ISO-8601 timestamp or date string from the document if present, otherwise empty string.' },
+                  },
+                  required: ['id', 'name', 'type', 'description'],
+                },
+              },
+              relations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    source: { type: Type.STRING, description: 'Exact ID of source entity from entities array.' },
+                    target: { type: Type.STRING, description: 'Exact ID of target entity from entities array.' },
+                    label: { type: Type.STRING, description: 'Short snake_case forensic verb (e.g. accessed, transferred_to, owns, executed, connected_to).' },
+                    confidence: { type: Type.NUMBER, description: 'Confidence score from 0.5 to 1.0 based on document explicitness.' },
+                    timestamp: { type: Type.STRING, description: 'Timestamp from the document if available, else empty string.' },
+                  },
+                  required: ['source', 'target', 'label', 'confidence'],
+                },
+              },
+              sampleLogs: {
+                type: Type.STRING,
+                description: 'Verbatim or structured forensic log lines extracted from the document (IPs, hashes, emails, paths, timestamps), separated by newlines.',
+              },
+              timeline: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    timestamp: { type: Type.STRING },
+                    actor: { type: Type.STRING },
+                    summary: { type: Type.STRING },
+                  },
+                  required: ['timestamp', 'actor', 'summary'],
+                },
+              },
+              checks: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    label: { type: Type.STRING },
+                    status: { type: Type.STRING, description: 'One of: passed, warning, info.' },
+                    detail: { type: Type.STRING },
+                  },
+                  required: ['label', 'status', 'detail'],
+                },
+              },
+              evidenceGaps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Missing timestamps, unverified actors, or ambiguities noted during scanning.',
+              },
+            },
+            required: [
+              'documentTypeDetected',
+              'sourceSummary',
+              'title',
+              'incidentType',
+              'description',
+              'entities',
+              'relations',
+              'sampleLogs',
+              'timeline',
+              'checks',
+              'evidenceGaps',
+            ],
+          },
+        },
+      }),
+    1
+  );
+
+  const parsed = safeJsonParse<any>(response.text, 'Empty structured extraction returned while scanning case document.');
+  const nowIso = new Date().toISOString();
+
+  // Normalize & deduplicate extracted entities strictly
+  const rawEntities = Array.isArray(parsed.entities) ? parsed.entities.slice(0, 60) : [];
+  const usedIds = new Set<string>();
+  const idRemap = new Map<string, string>();
+  const normalizedEntities: ScannedCaseEntity[] = [];
+
+  for (let i = 0; i < rawEntities.length; i++) {
+    const item = rawEntities[i];
+    if (!item || typeof item !== 'object') continue;
+    const rawId = String(item.id || item.name || '').trim();
+    let candidateId = sanitizeEntityId(rawId, i);
+    let suffix = 2;
+    while (usedIds.has(candidateId)) {
+      candidateId = `${sanitizeEntityId(rawId, i).slice(0, 42)}_${suffix++}`;
+    }
+    usedIds.add(candidateId);
+    if (rawId) idRemap.set(rawId, candidateId);
+    idRemap.set(candidateId, candidateId);
+
+    const rawType = String(item.type || 'event').trim().toLowerCase();
+    const safeType = (ALLOWED_ENTITY_TYPES.has(rawType) ? rawType : 'event') as ScannedCaseEntity['type'];
+
+    normalizedEntities.push({
+      id: candidateId,
+      name: String(item.name || candidateId).trim().slice(0, 120),
+      type: safeType,
+      description: String(item.description || '').trim().slice(0, 360),
+      timestamp: typeof item.timestamp === 'string' && item.timestamp.trim() ? item.timestamp.trim().slice(0, 64) : nowIso,
+    });
+  }
+
+  // Normalize & validate relations strictly against extracted entity IDs
+  const rawRelations = Array.isArray(parsed.relations) ? parsed.relations.slice(0, 140) : [];
+  const seenEdges = new Set<string>();
+  const normalizedRelations: ScannedCaseRelation[] = [];
+
+  for (let i = 0; i < rawRelations.length; i++) {
+    const rel = rawRelations[i];
+    if (!rel || typeof rel !== 'object') continue;
+    const srcRaw = String(rel.source || '').trim();
+    const dstRaw = String(rel.target || '').trim();
+    const source = idRemap.get(srcRaw) || (usedIds.has(srcRaw) ? srcRaw : '');
+    const target = idRemap.get(dstRaw) || (usedIds.has(dstRaw) ? dstRaw : '');
+    if (!source || !target) continue;
+
+    const label =
+      String(rel.label || 'linked_to')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_ -]+/g, '')
+        .replace(/\s+/g, '_')
+        .slice(0, 48) || 'linked_to';
+    const edgeKey = `${source}::${label}::${target}`;
+    if (seenEdges.has(edgeKey)) continue;
+    seenEdges.add(edgeKey);
+
+    const confNum = Number(rel.confidence);
+    const confidence = Number.isFinite(confNum)
+      ? Math.round(Math.max(0.1, Math.min(1.0, confNum)) * 100) / 100
+      : 0.85;
+
+    normalizedRelations.push({
+      id: `rel_scan_${Date.now()}_${i + 1}`,
+      source,
+      target,
+      label,
+      confidence,
+      timestamp: typeof rel.timestamp === 'string' && rel.timestamp.trim() ? rel.timestamp.trim().slice(0, 64) : nowIso,
+    });
+  }
+
+  // Deterministic server-side verification checks appended/merged cleanly
+  const connectedIds = new Set<string>();
+  normalizedRelations.forEach((r) => {
+    connectedIds.add(r.source);
+    connectedIds.add(r.target);
+  });
+  const orphanEntities = normalizedEntities.filter((e) => !connectedIds.has(e.id));
+
+  const aiChecks: ScannedDocumentCheck[] = Array.isArray(parsed.checks)
+    ? parsed.checks.slice(0, 6).map((c: any) => ({
+        label: String(c?.label || 'Document Check').trim().slice(0, 80),
+        status: (['passed', 'warning', 'info'].includes(String(c?.status)) ? c.status : 'info') as ScannedDocumentCheck['status'],
+        detail: String(c?.detail || '').trim().slice(0, 260),
+      }))
+    : [];
+
+  const deterministicChecks: ScannedDocumentCheck[] = [
+    {
+      label: 'Entity & Link Integrity',
+      status: normalizedEntities.length >= 2 && normalizedRelations.length >= 1 ? 'passed' : 'warning',
+      detail: `${normalizedEntities.length} entities and ${normalizedRelations.length} verified directed links extracted (all edge endpoints validated against entity IDs).`,
+    },
+    ...(orphanEntities.length > 0
+      ? [
+          {
+            label: 'Unlinked Entities Detected',
+            status: 'warning' as const,
+            detail: `${orphanEntities.length} extracted ${orphanEntities.length === 1 ? 'entity has' : 'entities have'} no direct relation yet (${orphanEntities.slice(0, 3).map((e) => e.id).join(', ')}). You can link or uncheck them below.`,
+          },
+        ]
+      : []),
+  ];
+
+  const cleanTitle = String(parsed.title || params.fileName || 'Scanned Forensic Case')
+    .trim()
+    .slice(0, 118);
+  const cleanIncidentType = String(parsed.incidentType || 'Digital Forensic Investigation')
+    .trim()
+    .slice(0, 96);
+  const cleanDescription = String(parsed.description || parsed.sourceSummary || 'Forensic case generated from uploaded official document.')
+    .trim()
+    .slice(0, 980);
+  const cleanSampleLogs = String(parsed.sampleLogs || '').trim().slice(0, 19500);
+
+  const timeline: ScannedTimelineEvent[] = Array.isArray(parsed.timeline)
+    ? parsed.timeline.slice(0, 25).map((t: any) => ({
+        timestamp: String(t?.timestamp || 'Unspecified').trim().slice(0, 64),
+        actor: String(t?.actor || 'Unknown').trim().slice(0, 80),
+        summary: String(t?.summary || '').trim().slice(0, 240),
+      }))
+    : [];
+
+  const evidenceGaps: string[] = Array.isArray(parsed.evidenceGaps)
+    ? parsed.evidenceGaps.slice(0, 10).map((g: any) => String(g || '').trim().slice(0, 220)).filter(Boolean)
+    : [];
+
+  return {
+    model: MODEL_NAME,
+    extractionMode: 'ai',
+    scannedAt: nowIso,
+    documentTypeDetected: String(parsed.documentTypeDetected || 'Forensic Case Document').trim().slice(0, 100),
+    sourceSummary: String(parsed.sourceSummary || cleanDescription).trim().slice(0, 400),
+    title: cleanTitle.length >= 3 ? cleanTitle : 'Scanned Forensic Case',
+    incidentType: cleanIncidentType.length >= 2 ? cleanIncidentType : 'Digital Forensic Investigation',
+    description: cleanDescription,
+    entities: normalizedEntities,
+    relations: normalizedRelations,
+    sampleLogs: cleanSampleLogs,
+    timeline,
+    checks: [...deterministicChecks, ...aiChecks].slice(0, 7),
+    evidenceGaps,
+  };
+}
+
 
